@@ -1,0 +1,13 @@
+bin/
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.test
+*.tmp*
+.env
+.env.local
+.DS_Store

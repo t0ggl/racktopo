@@ -1,0 +1,2237 @@
+// Racks (decision 0019): draw 19" or 10" mini racks of any height and mount
+// hardware in them. Every item is drawn from the hardware library
+// (hardware.ts); linking it to an inventory device adds live status and, for
+// switches and servers, live ports.
+//
+// Three modes (decision 0111). View, the first: click hardware to light up its
+// cables and see its health, power and cables beside the racks; new hardware is dragged in from the side lists, as in
+// Arrange (decision 0113). Arrange: also drag within the racks; click an item for its form. Cabling: the hardware is locked
+// and the racks become a canvas you zoom with the wheel and pan by dragging;
+// click a port, then the port it connects to; click a cable to edit it in the
+// panel on the right. Zoom is a transform on a fixed layout, so ports never
+// change size or move relative to each other.
+// U1 is the bottom of a rack; an item fills position .. position+height-1. An
+// item on a shelf has the shelf's place. The racks are seen from the front or
+// the rear; full-depth gear shows on both, the rest leaves a hint of itself.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type FormEvent, type ReactNode, type TouchEvent } from "react";
+import { api, HttpError, type Asset, type BMC, type Ports, type PowerMeter, type PowerReport, type Rack, type RackCable, type RackItem, type RackItemInput, type RackItemKind, type RackUndo, type TopoLink, type TopoNode } from "./api";
+import { bmcKind, controllerCandidates, hasMgmtPort } from "./bmc";
+import { kindLabel, statusOf } from "./DeviceNodeView";
+import { DeviceIcon } from "./DevicePicture";
+import { statusText } from "./status";
+import { Icon } from "./Icons";
+import { DraftNote, SaveStatus, useDraft, useSavedValue } from "./autosave";
+import { Modal } from "./ManualTools";
+import { PortMapMenu } from "./PortMapExport";
+import { PageBar, PageHeader } from "./Shell";
+import { RackBack, RackFace, SHELF_PLATE, ShelfThing } from "./RackFace";
+import { RackInspector, RackOverview } from "./RackInspector";
+import {
+  canShelve, canSwap, copyLabel, findItems, freeStarts, fullDepth, isShelf, MAX_ON_SHELF, modelText, nudge, onShelf, placeAt, plugIntoLink, portOn, removeItemQuestion, removeRackQuestion,
+  runOf, sideOf, tintsFor, troubleOf, upsByDevice, usedUnits, wiresOf, type Face, type Tint, type Tinting,
+} from "./rackView";
+import { runText, type RunNames } from "./RackRoute";
+import { useTouchDrag } from "./useTouchDrag";
+import { exactOf, gearChoices, gearDepth, gearLibrary, gearName, gearOf, gearPortText, gearPreset, gearUnits, isGear, useGear, wantGear, type Gear, type GearCategory, type Parts } from "./gear";
+import { GearParts } from "./GearParts";
+import { GearPicker, gearLine, PickStep, type GearPickerProps } from "./GearPicker";
+import { showing } from "./showing";
+import { categories, fitsWidth, kindForDevice, kindNames, matchPreset, presetById, presetFor, presets, type Preset } from "./hardware";
+import { closeTo, href, navigate, useViewState, type Route } from "./route";
+import { useStream } from "./useStream";
+import { cableHex, speedText } from "./cables";
+import { buildWires, CableForm, CableLegend, CableOverlay, itemName, portName, RouteBuilder, RouteForm, wireColor, type ColorMode, type Wire, type WireEnd } from "./RackCables";
+import { usePanZoom, useZoom, type PanZoom } from "./usePanZoom";
+import { uiScale } from "./uiSize";
+import { PHONE, TOUCH, matches, useMedia } from "./usePhone";
+
+// The racks are always laid out at one size: px per rack unit and a 19" rack's width.
+const U_PX = 30;
+const RACK_W = 560;
+const rackWidth = (inches: number) => Math.round(RACK_W * (inches === 10 ? 0.56 : 1));
+const RAILS = 72; // cabinet padding + both number rails
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 4;
+const DOCK_W = 380; // the cabling panel on the right, px
+
+function stored(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function store(key: string, v: string) {
+  try {
+    localStorage.setItem(key, v);
+  } catch {
+    /* storage blocked */
+  }
+}
+
+const sizes: Record<number, number[]> = { 19: [6, 9, 12, 15, 18, 22, 24, 27, 32, 42, 45, 48], 10: [4, 6, 8, 9, 10, 12, 16] };
+const infraKinds = new Set(["router", "switch", "server", "nas", "ap", "unmanaged", "other"]);
+
+function span(position: number, height: number): string {
+  return height === 1 ? `U${position}` : `U${position}–U${position + height - 1}`;
+}
+
+function deviceText(n: TopoNode): string {
+  return [n.vendor, n.model, n.model_name].filter(Boolean).join(" ");
+}
+
+/** A library look for a device: from its model, else from its name (a server named after its model). */
+function matchDevice(n: TopoNode): Preset | undefined {
+  return matchPreset(deviceText(n)) ?? matchPreset(n.hardware ?? n.name);
+}
+
+/** What mounting a device creates: its type, look and height. */
+function forDevice(n: TopoNode, catalogU?: number, meter?: PowerMeter): { kind: RackItemKind; preset: string; height: number; ports?: number } {
+  const p = matchDevice(n);
+  if (p) return { kind: p.kind, preset: p.id, height: p.height };
+  // Discovery has no kind for a UPS or a PDU; what reads its power does.
+  const kind = meter?.kind === "ups" || meter?.kind === "pdu" ? meter.kind : kindForDevice(n.kind);
+  const height = catalogU && catalogU > 0 ? Math.max(1, Math.ceil(catalogU)) : kind === "server" || kind === "storage" || kind === "ups" ? 2 : 1;
+  return { kind, preset: "", height, ...(kind === "pdu" && meter?.outlets?.length ? { ports: meter.outlets.length } : {}) };
+}
+
+/** How to draw an item: its exact model (a linked device's own goes first), its chosen look, else one matching its device's model, else its type's default. */
+function lookFor(it: Pick<RackItem, "kind" | "preset" | "height" | "gear" | "parts">, node?: TopoNode, live?: Ports): Preset {
+  const exact = gearOf(it, live, gearLibrary());
+  if (exact) return exact;
+  if (!it.preset && node) {
+    const m = matchDevice(node);
+    if (m && m.height === it.height) return m;
+  }
+  return presetFor(it.kind, it.preset, it.height);
+}
+
+/** What mounting a model creates. Its look is drawn from the model; preset stays empty. The model's name is
+ * saved as text too: labels, the port map, power and the showcase name an item by it. */
+function newFromGear(g: Gear): NewItem {
+  return { kind: g.kind, gear: g.id, model: gearName(g), height: gearUnits(g), ports: g.kind === "patch" ? gearPreset(g, undefined, gearLibrary()).ports : undefined, depth: gearDepth(g) ?? "" };
+}
+
+/** One device, one model (decision 0119): what was picked in the rack is saved with the device too. */
+async function modelToDevice(it: RackItemInput, live: Map<string, Ports>) {
+  if (!it.device_id || !it.gear) return;
+  const fp = live.get(it.device_id)?.faceplate;
+  if ((fp?.gear === it.gear || fp?.override?.model === it.gear.replace(/^nb\//, "")) && JSON.stringify(fp.override?.parts ?? {}) === JSON.stringify(it.parts ?? {})) return;
+  await api.saveFaceplate(it.device_id, { model: it.gear, parts: it.parts, layout: fp?.override?.layout ?? null });
+}
+
+type NewItem = Omit<RackItemInput, "rack_id" | "position">;
+type Drag = { what: "new"; item: NewItem; offset: number } | { what: "item"; item: RackItem; offset: number };
+/** Where a drag would land: a free place, on a shelf, or in another item's place (the two swap). */
+type Aim = { rack: number; position: number; height: number; ok: boolean; shelf?: RackItem; slot?: number; swap?: RackItem };
+type Draft = { id?: number; init: Partial<RackItemInput> };
+type Pending = { rack: number; item: number; key: string };
+type Mode = "view" | "arrange" | "cabling";
+const MODE_KEY = "racktopo.racks.mode"; // not the key from before View: everyone starts there once
+const isMode = (v: string): v is Mode => v === "view" || v === "arrange" || v === "cabling";
+
+const tintNames: Record<Tinting, string> = { status: "Status", power: "Power", ports: "Ports in use", warranty: "Warranty" };
+
+export function RacksPage({ target, onLoggedOut }: { target: Extract<Route, { page: "racks" }>; onLoggedOut: () => void }) {
+  const [racks, setRacks] = useState<Rack[] | null>(null);
+  const [maxUnits, setMaxUnits] = useState(60);
+  const [nodes, setNodes] = useState<TopoNode[]>([]);
+  const [heights, setHeights] = useState<Map<string, number>>(new Map());
+  const [gears, setGears] = useState<Map<string, string>>(new Map()); // device → its exact model
+  const [live, setLive] = useState<Map<string, Ports>>(new Map());
+  const [err, setErr] = useState("");
+  const [toast, setToast] = useState<{ text: string; undo?: boolean } | null>(null);
+  const [undo, setUndo] = useState<RackUndo | null>(null);
+  const [assets, setAssets] = useState<Asset[] | null>(null);
+  const [tinting, setTinting] = useState<Tinting>("status");
+  const [q, setQ] = useState("");
+  const [rackForm, setRackForm] = useState<Rack | "new" | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [tab, setTab] = useState<"devices" | "hardware">("devices");
+  const [cables, setCables] = useState<RackCable[]>([]);
+  const [colors, setColors] = useState<string[]>(Object.keys(cableHex));
+  const [links, setLinks] = useState<TopoLink[]>([]);
+  const [bmcs, setBmcs] = useState<BMC[]>([]);
+  const [mode, setModeState] = useViewState<Mode>("mode", () => {
+    if (target.item || target.device || target.rack) return "view";
+    if (target.mount) return "arrange";
+    const m = stored(MODE_KEY, "view");
+    return isMode(m) ? m : "view";
+  });
+  const [face, setFace] = useViewState<Face>("face", "front");
+  // The hardware selected in View has an address, so it can be linked to.
+  const setPicked = useCallback((item: number) => navigate({ page: "racks", item }), []);
+  const closePicked = useCallback(() => closeTo({ page: "racks" }), []);
+  const [power, setPower] = useState<PowerReport | null>(null);
+  const [showCables, setShowCables] = useState(() => stored("racktopo.rackcables", "on") === "on");
+  const [showFound, setShowFound] = useState(() => stored("racktopo.rackfound", "on") === "on");
+  const [color, setColor] = useState("blue");
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [wireEdit, setWireEdit] = useState<(Wire & { via?: { panel: number; port: number } }) | null>(null);
+  const [colorMode, setColorModeState] = useState<ColorMode>(() => (stored("racktopo.rackcolor", "speed") === "color" ? "color" : "speed"));
+  const [side, setSide] = useState<"front" | "back">("front");
+  const [exitText, setExitText] = useState<string | null>(null); // "leaves the rack" being typed
+  const [dockOpen, setDockOpen] = useState(() => !matches(PHONE)); // on a phone it opens when asked for
+  const [building, setBuilding] = useState<{ start?: WireEnd } | null>(null); // the route builder is open
+  const pickRef = useRef<((item: number, port: string) => void) | null>(null);
+  const [picking, setPicking] = useState(false);
+  const onPick = useCallback((cb: ((item: number, port: string) => void) | null) => {
+    pickRef.current = cb;
+    setPicking(!!cb);
+  }, []);
+  const drag = useRef<Drag | null>(null);
+  const [dragging, setDragging] = useState(0);
+  const [hover, setHover] = useState<Aim | null>(null);
+  const cabling = mode === "cabling";
+
+  const fail = useCallback(
+    (e: unknown) => {
+      if (e instanceof HttpError && e.status === 401) onLoggedOut();
+      else setErr(e instanceof Error ? e.message : String(e));
+    },
+    [onLoggedOut],
+  );
+  const loadRacks = useCallback(
+    () =>
+      Promise.all([api.racks(), api.bmcs().catch(() => [] as BMC[])])
+        .then(([r, b]) => (setRacks(r.racks), setCables(r.cables ?? []), setUndo(r.undo ?? null), r.colors?.length && setColors(r.colors), setMaxUnits(r.max_units || 60), setBmcs(b), setErr("")))
+        .catch(fail),
+    [fail],
+  );
+  const loadNodes = useCallback(() => {
+    // Extra: the page works without it (a UPS's own state, watts).
+    api.power().then(setPower, () => undefined);
+    return api.topology().then((t) => (setNodes(t.nodes), setLinks(t.links))).catch(fail);
+  }, [fail]);
+  useEffect(() => {
+    void loadRacks();
+    void loadNodes();
+    api
+      .faceplates()
+      .then((r) => {
+        setHeights(new Map(r.devices.filter((d) => d.height_u).map((d) => [d.id, d.height_u!])));
+        setGears(new Map(r.devices.filter((d) => d.gear).map((d) => [d.id, d.gear!])));
+      })
+      .catch(() => undefined);
+  }, [loadRacks, loadNodes]);
+
+  const { lib } = useGear(); // redraws when the exact models arrive
+  const fromNetBox = (racks ?? []).flatMap((r) => r.items.map((it) => it.gear ?? "")).filter((id) => id.startsWith("nb/")).join(" ");
+  useEffect(() => {
+    if (fromNetBox) wantGear(fromNetBox.split(" "), api.gearFromNetBox).catch(() => undefined);
+  }, [fromNetBox]);
+  const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const ups = useMemo(() => upsByDevice(power), [power]);
+
+  /** The UPS or PDU a device is, if its power is read. */
+  const meterOf = useMemo(() => {
+    const m = new Map<string, PowerMeter>();
+    for (const x of [...(power?.meters ?? []), ...(power?.ups ?? [])]) if (x.kind === "ups" || x.kind === "pdu") m.set(x.device_id, x);
+    return m;
+  }, [power]);
+  useEffect(() => {
+    if (tinting === "warranty" && !assets) api.assets().then((r) => setAssets(r.items ?? []), fail);
+  }, [tinting, assets, fail]);
+
+  // Live ports of every linked device that has any, refreshed after each scan.
+  const [scan, setScan] = useState(0);
+  const linked = useMemo(
+    () =>
+      [...new Set((racks ?? []).flatMap((r) => r.items.map((it) => it.device_id ?? "")).filter((id) => id && (byId.get(id)?.ports ?? 0) > 0))]
+        .sort()
+        .join(","),
+    [racks, byId],
+  );
+  useEffect(() => {
+    if (!linked) return;
+    let alive = true;
+    Promise.all(linked.split(",").map((id) => api.ports(id).then((p) => [id, p] as const).catch(() => null))).then((rs) => {
+      if (alive) setLive(new Map(rs.filter((x): x is readonly [string, Ports] => x !== null)));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [linked, scan]);
+  const stream = useStream({
+    onEvents: () => void loadNodes(),
+    onCycle: () => (void loadNodes(), setScan((s) => s + 1)),
+    onError: () => undefined,
+  });
+
+  const mounted = useMemo(() => {
+    const m = new Map<string, { rack: Rack; item: RackItem }>();
+    for (const r of racks ?? []) for (const it of r.items) if (it.device_id) m.set(it.device_id, { rack: r, item: it });
+    return m;
+  }, [racks]);
+
+  // Management controllers: controller device → the item it manages, and back.
+  const { bmcItem, itemBmc } = useMemo(() => {
+    const byDev = new Map<string, number>();
+    for (const r of racks ?? []) for (const it of r.items) if (it.device_id) byDev.set(it.device_id, it.id);
+    const bmcItem = new Map<string, number>();
+    const itemBmc = new Map<number, string>();
+    for (const b of bmcs) {
+      const item = b.host_item_id || (b.host_device_id ? byDev.get(b.host_device_id) : undefined);
+      if (!item) continue;
+      bmcItem.set(b.device_id, item);
+      itemBmc.set(item, b.device_id);
+    }
+    return { bmcItem, itemBmc };
+  }, [racks, bmcs]);
+  /** What an item's management port is called, and whether its controller is up. */
+  const mgmtFor = (it: RackItem, p: Preset, node?: TopoNode) => {
+    const ctl = itemBmc.get(it.id);
+    const c = ctl ? byId.get(ctl) : undefined;
+    return {
+      kind: bmcKind(p.vendor, it.model, it.preset, node?.vendor, c?.vendor),
+      on: !!c && c.present && c.status === "up",
+      name: c ? `${c.name}${c.mgmt_ip && c.mgmt_ip !== c.name ? ` (${c.mgmt_ip})` : ""}` : undefined,
+    };
+  };
+
+  const picked = target.item ?? (target.device ? mounted.get(target.device)?.item.id : undefined) ?? 0;
+
+  const phone = useMedia(PHONE);
+  const fitRacks = useFitWidth(phone);
+  const touch = useMedia(TOUCH);
+
+  // --- cabling mode: a fixed-height stage with the racks on a pan/zoom canvas ---
+  const pz = usePanZoom({ min: MIN_ZOOM, max: MAX_ZOOM, enabled: cabling });
+  const { setView, zoomBy, stageRef, canvasRef } = pz;
+  const [stageH, setStageH] = useState(600);
+  useLayoutEffect(() => {
+    if (!cabling) return;
+    const fit = () => {
+      const el = stageRef.current;
+      if (el) setStageH(Math.max(420, Math.round(window.innerHeight - el.getBoundingClientRect().top - 16)));
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, [cabling, racks === null, racks?.length === 0, err, stageRef]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Fit every rack in the free part of the stage ("width": fill the width, top aligned). */
+  const fitView = useCallback(
+    (how: "all" | "width") => {
+      const st = stageRef.current;
+      const cv = canvasRef.current;
+      if (!st || !cv) return;
+      const beside = dockOpen && !matches(PHONE); // on a phone the panel is a sheet at the bottom
+      const k = uiScale(); // the panel is drawn at the UI size
+      const free = st.clientWidth - (beside ? (DOCK_W + 24) * k : 0) - 32;
+      const cw = cv.offsetWidth;
+      const ch = cv.offsetHeight;
+      if (!cw || !ch) return;
+      const sw = free / cw;
+      const s = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, how === "all" ? Math.min(sw, (st.clientHeight - 32) / ch) : Math.min(sw, 1.6 * k)));
+      setView({ s, x: 16 + Math.max(0, (free - cw * s) / 2), y: how === "all" ? Math.max(16, (st.clientHeight - ch * s) / 2) : 16 });
+    },
+    [dockOpen, setView, stageRef, canvasRef],
+  );
+  const fittedOnce = useRef(false);
+  useLayoutEffect(() => {
+    if (!cabling) {
+      fittedOnce.current = false;
+      return;
+    }
+    if (fittedOnce.current || !racks?.length) return;
+    fittedOnce.current = true;
+    fitView("width");
+  }, [cabling, racks, stageH, fitView]);
+
+  // Whatever was half done in the other mode is dropped, also when "back" changes it.
+  const modeWas = useRef(mode);
+  useEffect(() => {
+    if (modeWas.current === mode) return;
+    modeWas.current = mode;
+    setPending(null);
+    setWireEdit(null);
+    setExitText(null);
+    setBuilding(null);
+    onPick(null);
+  }, [mode, onPick]);
+  // "Add hardware": to the list it is dragged from, in place of the details.
+  const palRef = useRef<HTMLElement>(null);
+  const [calling, setCalling] = useState(0);
+  const callPalette = () => {
+    if (picked) closePicked();
+    setTab("hardware");
+    setCalling((n) => n + 1);
+  };
+  useEffect(() => {
+    if (!calling || picked) return;
+    palRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    const t = window.setTimeout(() => setCalling(0), 1600);
+    return () => window.clearTimeout(t);
+  }, [calling, picked]);
+  const setMode = (m: Mode) => {
+    setModeState(m);
+    store(MODE_KEY, m);
+  };
+  const toggleCables = (v: boolean) => (setShowCables(v), store("racktopo.rackcables", v ? "on" : "off"));
+  const toggleFound = (v: boolean) => (setShowFound(v), store("racktopo.rackfound", v ? "on" : "off"));
+  const setColorMode = (m: ColorMode) => (setColorModeState(m), store("racktopo.rackcolor", m));
+
+  // Keys in cabling mode: Esc steps back, + / - zoom, 0 fits.
+  useEffect(() => {
+    if (!cabling) return;
+    const k = (e: KeyboardEvent) => {
+      const typing = (e.target as HTMLElement).closest?.("input, select, textarea");
+      if (e.key === "Escape") {
+        if (pickRef.current) onPick(null);
+        else if (building) setBuilding(null);
+        else if (exitText !== null) setExitText(null);
+        else if (pending) setPending(null);
+        else if (wireEdit) setWireEdit(null);
+        return;
+      }
+      if (typing || draft || rackForm) return;
+      if (e.key === "+" || e.key === "=") zoomBy(1.25);
+      else if (e.key === "-") zoomBy(1 / 1.25);
+      else if (e.key === "0") fitView("all");
+    };
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [cabling, pending, wireEdit, exitText, draft, rackForm, zoomBy, fitView, building, onPick]);
+
+  // In View, Esc closes the details.
+  useEffect(() => {
+    if (mode !== "view" || !picked) return;
+    const k = (e: KeyboardEvent) => e.key === "Escape" && !draft && !rackForm && closePicked();
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [mode, picked, draft, rackForm, closePicked]);
+
+  // Everything to draw, across racks: cables typed in, then discovered links nobody routed.
+  const wires = useMemo(
+    () => buildWires({ racks: racks ?? [], cables, links, byId, live, showFound, bmcItem }),
+    [racks, cables, links, byId, live, showFound, bmcItem, lib],
+  );
+  const itemRack = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const r of racks ?? []) for (const it of r.items) m.set(it.id, r.id);
+    return m;
+  }, [racks]);
+  const allItems = useMemo(() => new Map((racks ?? []).flatMap((r) => r.items.map((it) => [it.id, it] as const))), [racks]);
+  const pickedItem = mode === "view" ? allItems.get(picked) : undefined;
+  const panels = useMemo(() => new Set([...allItems.values()].filter((it) => it.kind === "patch").map((it) => it.id)), [allItems]);
+  const pickedId = pickedItem?.id;
+  const lit = useMemo(() => (cabling ? undefined : pickedId ? wiresOf(wires, pickedId, panels) : undefined), [cabling, pickedId, wires, panels]);
+  // Keep what is selected in sight: clear of the details on a small screen, or in another rack when followed there.
+  useEffect(() => {
+    if (pickedId) document.querySelector(`.rk-racks [data-item="${pickedId}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+  }, [pickedId]);
+  /** A port for people: its live name with the faceplate position's ("Port7 (1gb 1)", decision 0083). */
+  const portText = (item: number, key: string) => {
+    const it = allItems.get(item);
+    const lv = it?.device_id ? live.get(it.device_id) : undefined;
+    return lv?.ports.find((p) => p.name === key)?.display || (it && gearPortText(gearOf(it, lv, lib), key)) || portName(key);
+  };
+  /** Names for a cable's run, step by step. */
+  const runNames: RunNames = {
+    name: (item) => itemName(allItems.get(item), byId),
+    port: portText,
+    where: (item) => {
+      const it = allItems.get(item);
+      const rack = racks?.find((r) => r.id === it?.rack_id);
+      return it && rack ? `${rack.name} · ${span(it.position, it.height)}` : "";
+    },
+    device: (item) => allItems.get(item)?.device_id,
+    byId,
+    links,
+  };
+  const drawCables = cabling || showCables;
+  // From the rear only cables with an end there are drawn; the other end goes round to the front.
+  const seen = useMemo(() => {
+    if (face === "front") return wires;
+    const on = (e: WireEnd) => {
+      const it = allItems.get(e.item);
+      const lv = it?.device_id ? live.get(it.device_id) : undefined;
+      return portOn("rear", e, it, it && lookFor(it, it.device_id ? byId.get(it.device_id) : undefined, lv), lv);
+    };
+    return wires.filter((w) => on(w.a) || (!!w.b && on(w.b)));
+  }, [face, wires, allItems, byId, live, lib]);
+
+  // Plugs drawn in the front ports of every cable that is drawn.
+  const plugs = useMemo(() => {
+    const m = new Map<number, Map<string, string>>();
+    const put = (item: number, port: string, c: string) => {
+      if (!m.has(item)) m.set(item, new Map());
+      m.get(item)!.set(port, c);
+    };
+    for (const w of wires) {
+      if (!w.cable && !drawCables) continue;
+      const c = wireColor(w, colorMode);
+      put(w.a.item, w.a.port, c);
+      if (w.b) put(w.b.item, w.b.port, c);
+    }
+    return m;
+  }, [wires, drawCables, colorMode]);
+
+  const wireAt = (item: number, port: string) =>
+    wires.find((w) => (w.a.item === item && w.a.port === port) || (w.b?.item === item && w.b.port === port));
+  const onPort = (r: Rack, it: RackItem, key0: string, iface?: string) => {
+    if (!cabling) {
+      if (iface && it.device_id) navigate({ page: "device", id: it.device_id, port: iface });
+      return;
+    }
+    // Patch panels have a back: the same port, "r<N>".
+    const key = it.kind === "patch" && face === "front" && side === "back" && /^\d+$/.test(key0) ? `r${key0}` : key0;
+    // The route builder asked for a port: hand it this one.
+    if (pickRef.current) return pickRef.current(it.id, key);
+    const existing = wireAt(it.id, key);
+    if (!pending) {
+      setExitText(null);
+      if (existing) return (setWireEdit(existing), setDockOpen(true));
+      setWireEdit(null);
+      setDockOpen(true);
+      return setPending({ rack: r.id, item: it.id, key });
+    }
+    if (pending.item === it.id && pending.key === key) return setPending(null);
+    if (existing?.cable) return setErr(`${itemName(it, byId)} ${portText(it.id, key)} already has a cable. Press Esc, then click it to change or remove that cable.`);
+    const from = pending;
+    setPending(null);
+    // A live port usually has a discovered link: that link runs through this cable.
+    if (existing?.link) {
+      const plug = plugIntoLink({ item: from.item, port: from.key }, { item: it.id, port: key }, existing, panels, cables);
+      if ("route" in plug) return setWireEdit({ ...plug.route, via: { panel: from.item, port: Number(from.key) } });
+      return void act(() => api.patch({ a_item: from.item, a_port: from.key, b_item: it.id, b_port: key, color, ...plug.cable }), "Cable added. It's drawn instead of the discovered link.");
+    }
+    void act(() => api.patch({ a_item: from.item, a_port: from.key, b_item: it.id, b_port: key, color }), "Cable added.");
+  };
+  const leaveRack = (where: string) => {
+    if (!pending || !where.trim()) return;
+    const from = pending;
+    setPending(null);
+    setExitText(null);
+    void act(() => api.patch({ a_item: from.item, a_port: from.key, exit: where.trim(), color }), "Cable added.");
+  };
+  // The ports a cable end can be plugged into on an item: its management and
+  // network port, a patch panel's fronts and backs, a switch's ports (live, or
+  // as drawn), a linked device's physical ports as it reports them.
+  const portChoices = (itemId: number) => {
+    const it = allItems.get(itemId);
+    if (!it) return [];
+    const node = it.device_id ? byId.get(it.device_id) : undefined;
+    const lv = it.device_id ? live.get(it.device_id) : undefined;
+    const pr = lookFor(it, node, lv);
+    const out: { name: string; label: string }[] = [];
+    if (isGear(pr) && pr.look.t !== "patch") return gearChoices(pr, lv);
+    if (hasMgmtPort(pr)) {
+      const m = mgmtFor(it, pr, node);
+      out.push({ name: "bmc", label: `${m.kind} — management port${m.name ? ` (${m.name})` : ""}` });
+    }
+    if (it.device_id && pr.look.t !== "switch" && pr.look.t !== "patch") out.push({ name: "nic", label: "Network port (which one isn't known)" });
+    if (pr.look.t === "patch") {
+      const n = it.ports || pr.ports || 24;
+      for (let i = 1; i <= n; i++) out.push({ name: String(i), label: `Front ${i}` });
+      for (let i = 1; i <= n; i++) out.push({ name: `r${i}`, label: `Back of ${i}` });
+    }
+    const phys = (lv?.ports ?? []).filter((x) => x.physical);
+    for (const x of phys)
+      out.push({
+        name: x.name,
+        label: `${x.display || x.name}${x.bond_parent ? ` (in ${x.bond_parent})` : ""}${x.oper_up ? ` · up${x.speed_mbps ? ` ${speedText(x.speed_mbps)}` : ""}` : " · no link"}`,
+      });
+    if (pr.look.t === "switch" && phys.length === 0) {
+      const n = it.ports || pr.ports || 0;
+      for (let i = 1; i <= n; i++) out.push({ name: `p${i}`, label: `Port ${i}` });
+      for (let i = 1; i <= (pr.look.sfp ?? 0); i++) out.push({ name: `s${i}`, label: `SFP ${i}` });
+    }
+    return out;
+  };
+  /** For a cable on a discovered link: where the link's device now is in the racks, if this
+   * route doesn't reach it yet (e.g. it was marked a server's iDRAC after the cable was made). */
+  const routeSuggestion = (w: Wire) => {
+    const c = w.cable;
+    if (!c || !c.link_id || c.b_item) return undefined;
+    const l = links.find((x) => x.id === c.link_id);
+    if (!l) return undefined;
+    const ends = new Set(cables.filter((x) => x.link_id === c.link_id).flatMap((x) => [x.a_item, x.b_item ?? 0]));
+    for (const e of [l.a, l.b]) {
+      const mountedItem = [...allItems.values()].find((it) => it.device_id === e.device_id);
+      const item = mountedItem?.id ?? bmcItem.get(e.device_id);
+      if (!item || ends.has(item)) continue;
+      const port = mountedItem ? e.interface || "nic" : "bmc";
+      const what = mountedItem ? itemName(mountedItem, byId) : `the ${mgmtFor(allItems.get(item)!, lookFor(allItems.get(item)!), undefined).kind} of ${itemName(allItems.get(item), byId)}`;
+      return { item, port, why: `${byId.get(e.device_id)?.name ?? "The other end"} is ${what}.` };
+    }
+    return undefined;
+  };
+  const onWire = (w: Wire) => {
+    if (!cabling || pending || building) return;
+    if (w.cable || w.link) (setWireEdit(w), setDockOpen(true));
+  };
+
+  const say = (text: string, undoable = false) => {
+    const t = { text, undo: undoable };
+    setToast(t);
+    window.setTimeout(() => setToast((now) => (now === t ? null : now)), undoable ? 8000 : 4000);
+  };
+  const act = async (f: () => Promise<unknown>, done?: string) => {
+    try {
+      await f();
+      setErr("");
+      if (done) say(done, true);
+    } catch (e) {
+      fail(e);
+    }
+    await loadRacks();
+  };
+  const undoLast = useCallback(async () => {
+    if (!undo) return;
+    try {
+      const r = await api.undoRack(undo.id);
+      setErr("");
+      const t = { text: `Undone: ${r.what}.` };
+      setToast(t);
+      window.setTimeout(() => setToast((now) => (now === t ? null : now)), 4000);
+    } catch (e) {
+      fail(e);
+    }
+    setWireEdit(null);
+    await loadRacks();
+    void loadNodes();
+  }, [undo, fail, loadRacks, loadNodes]);
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== "z" || draft || rackForm) return;
+      if ((e.target as HTMLElement).closest?.("input, select, textarea")) return;
+      e.preventDefault();
+      void undoLast();
+    };
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [undoLast, draft, rackForm]);
+  const formDone = async (msg: string) => {
+    setWireEdit(null);
+    await loadRacks();
+    say(msg);
+  };
+
+  // --- drag and drop (arrange mode) ---
+  const startDrag = (e: DragEvent, d: Drag) => {
+    drag.current = d;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", "racktopo-rack");
+    if (d.what === "item") setDragging(d.item.id);
+  };
+  const endDrag = () => {
+    drag.current = null;
+    setDragging(0);
+    setHover(null);
+  };
+  const shelfLook = (it: RackItem) => isShelf(it, lookFor(it, it.device_id ? byId.get(it.device_id) : undefined).look);
+  /** What dropping d at a point of a rack's bay would do. */
+  const aim = (d: Drag, x: number, y: number, bay: Element, r: Rack): Aim => {
+    const box = bay.getBoundingClientRect();
+    const under = Math.max(1, Math.min(r.units, Math.floor((box.bottom - y) / (box.height / r.units)) + 1));
+    const self = d.what === "item" ? d.item.id : 0;
+    const own = d.what === "item" && !d.item.shelf_id;
+    const there = r.items.find((it) => it.id !== self && !it.shelf_id && under >= it.position && under < it.position + it.height && (sideOf(it) === face || fullDepth(it)));
+    if (there && shelfLook(there) && canShelve(d.item.kind) && !(own && onShelf(r, self).length)) {
+      const on = onShelf(r, there.id).filter((it) => it.id !== self);
+      const across = (x - box.left - box.width * SHELF_PLATE) / (box.width * (1 - SHELF_PLATE));
+      const slot = Math.max(0, Math.min(on.length, Math.floor((face === "rear" ? 1 - across : across) * (on.length + 1))));
+      return { rack: r.id, position: there.position, height: there.height, ok: on.length < MAX_ON_SHELF, shelf: there, slot };
+    }
+    const height = d.what === "item" && d.item.shelf_id ? offShelf(d.item) : d.item.height;
+    const position = Math.max(1, Math.min(r.units - height + 1, under - Math.min(d.offset, height - 1)));
+    const at = { ...d.item, height, side: own ? sideOf(d.item) : face };
+    if (freeStarts(r, at, self).includes(position)) return { rack: r.id, position, height, ok: true };
+    if (own && there && d.what === "item" && canSwap(racks ?? [], d.item, there)) return { rack: r.id, position: there.position, height: there.height, ok: true, swap: there };
+    return { rack: r.id, position, height, ok: false };
+  };
+  /** The height of something taken off a shelf: its look's, else 1U. */
+  const offShelf = (it: RackItem) => presetById.get(it.preset ?? "")?.height ?? 1;
+  const drop = (d: Drag, t: Aim, r: Rack) => {
+    if (!t.ok) return;
+    const where = `${r.name}, ${span(t.position, t.height)}`;
+    if (t.swap && d.what === "item") {
+      const other = t.swap;
+      return void act(() => api.swapItems(d.item.id, other.id), `Swapped with ${itemName(other, byId)}.`);
+    }
+    const at = t.shelf
+      ? { ...d.item, rack_id: r.id, position: t.position, shelf_id: t.shelf.id, slot: t.slot }
+      : placeAt({ ...d.item, rack_id: r.id, position: t.position }, { rack_id: r.id, position: t.position, height: t.height, side: d.what === "item" && !d.item.shelf_id ? sideOf(d.item) : face });
+    const name = t.shelf ? itemName(t.shelf, byId) : where;
+    if (d.what === "item") {
+      if (d.item.rack_id === r.id && (d.item.shelf_id ?? 0) === (at.shelf_id ?? 0) && (t.shelf ? d.item.slot === t.slot : d.item.position === t.position)) return;
+      const { id, ...rest } = at as RackItem;
+      void act(() => api.editItem(id, rest), t.shelf ? `Put on ${name}.` : `Moved to ${name}.`);
+    } else void act(() => api.mount(at), t.shelf ? `Put on ${name}.` : `Mounted in ${name}.`);
+  };
+  const show = (t: Aim | null) =>
+    setHover((h) => (h && t && h.rack === t.rack && h.position === t.position && h.ok === t.ok && h.height === t.height && h.shelf?.id === t.shelf?.id && h.slot === t.slot && h.swap?.id === t.swap?.id ? h : t));
+  const onOver = (e: DragEvent, r: Rack) => {
+    if (!drag.current) return;
+    const t = aim(drag.current, e.clientX, e.clientY, e.currentTarget, r);
+    e.preventDefault();
+    e.dataTransfer.dropEffect = t.ok ? "move" : "none";
+    show(t);
+  };
+  const onDrop = (e: DragEvent, r: Rack) => {
+    e.preventDefault();
+    const d = drag.current;
+    const t = d && aim(d, e.clientX, e.clientY, e.currentTarget, r);
+    endDrag();
+    if (t && d) drop(d, t, r);
+  };
+  const bayAt = (x: number, y: number) => {
+    const bay = document.elementsFromPoint(x, y).map((e) => e.closest(".rk-bay")).find(Boolean);
+    const r = bay && racks?.find((k) => k.id === Number(bay.closest<HTMLElement>("[data-rack]")?.dataset.rack));
+    return bay && r ? { bay, r } : null;
+  };
+  const touchDrag = useTouchDrag<Drag>({
+    onLift: (d) => d.what === "item" && setDragging(d.item.id),
+    onMove: (d, x, y) => {
+      const at = bayAt(x, y);
+      show(at && aim(d, x, y, at.bay, at.r));
+    },
+    onDrop: (d, x, y) => {
+      const at = bayAt(x, y);
+      if (at) drop(d, aim(d, x, y, at.bay, at.r), at.r);
+    },
+    onEnd: endDrag,
+  });
+
+  const newFromDevice = (n: TopoNode): NewItem => {
+    const g = lib.byId.get(gears.get(n.id) ?? "");
+    return { device_id: n.id, ...(g ? newFromGear(g) : forDevice(n, heights.get(n.id), meterOf.get(n.id))) };
+  };
+  const newFromPreset = (p: Preset): NewItem => ({ kind: p.kind, preset: p.id, height: p.height, ports: p.ports });
+  /** Another one like it, not linked to a device, beside it on a shelf or in the nearest free place. */
+  const duplicate = (it: RackItem) => {
+    const rest: RackItemInput & { id?: number } = { ...it };
+    delete rest.id;
+    delete rest.device_id;
+    const node = it.device_id ? byId.get(it.device_id) : undefined;
+    const copy = { ...rest, preset: it.preset || lookFor(it, node).id, model: it.model || modelText(it, lookFor(it, node), node), label: copyLabel(it.label || node?.name || "", new Set([...allItems.values()].map((x) => itemName(x, byId)))) };
+    if (it.shelf_id) return void act(() => api.mount({ ...copy, slot: (it.slot ?? 0) + 1 }), "Duplicated on the same shelf.");
+    for (const r of [...(racks ?? [])].sort((a, b) => Number(b.id === it.rack_id) - Number(a.id === it.rack_id))) {
+      const at = freeStarts(r, it).sort((a, b) => Math.abs(a - it.position) - Math.abs(b - it.position))[0];
+      if (at) return void act(() => api.mount({ ...copy, rack_id: r.id, position: at }), `Duplicated in ${r.name}, ${span(at, it.height)}.`);
+    }
+    setErr(`No rack has ${it.height}U free for a copy of ${itemName(it, byId)}.`);
+  };
+  const step = (r: Rack, it: RackItem, up: boolean) => {
+    const to = nudge(r, it, up);
+    const { id, ...rest } = it;
+    if (to) void act(() => api.editItem(id, { ...rest, position: to }), `Moved to ${span(to, it.height)}.`);
+  };
+
+  // A device page's "mount it": the form, with the device chosen.
+  useEffect(() => {
+    if (!target.mount || !racks?.length || !nodes.length) return;
+    const n = byId.get(target.mount);
+    const has = mounted.get(target.mount);
+    navigate(has ? { page: "racks", item: has.item.id } : { page: "racks" }, true);
+    if (n && !has) setDraft({ init: newFromDevice(n) });
+  }, [target.mount, racks, nodes]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A link to one rack: bring it into view.
+  const haveRacks = !!racks?.length;
+  useEffect(() => {
+    if (!target.rack || !haveRacks || showing) return; // a picture shows that rack alone
+    const el = document.querySelector(`.rk-racks [data-rack="${target.rack}"]`);
+    el?.scrollIntoView({ block: "start", behavior: "smooth" });
+    el?.classList.add("called");
+    const t = window.setTimeout(() => el?.classList.remove("called"), 2200);
+    return () => window.clearTimeout(t);
+  }, [target.rack, haveRacks]);
+
+  // --- find and color ---
+  const nodeFor = (it: RackItem) => (it.device_id ? byId.get(it.device_id) : undefined);
+  const hits = cabling
+    ? []
+    : findItems(q, racks ?? [], (it) => {
+        const n = nodeFor(it);
+        return [itemName(it, byId), modelText(it, lookFor(it, n), n), n?.vendor, n?.name, n?.mgmt_ip, kindNames[it.kind], n && itemBmc.get(it.id) ? byId.get(itemBmc.get(it.id)!)?.mgmt_ip : ""].filter(Boolean).join(" ");
+      });
+  const goHit = () => {
+    if (!hits.length) return;
+    const next = hits[(hits.indexOf(picked) + 1) % hits.length]!;
+    const it = allItems.get(next);
+    if (it && face !== sideOf(it) && !fullDepth(it)) setFace(sideOf(it));
+    if (mode === "view") setPicked(next);
+    else document.querySelector(`.rk-racks [data-item="${next}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+  };
+  const tints = cabling || tinting === "status" ? undefined : tintsFor(tinting, racks ?? [], { live, cables, power, assets: assets ?? [], portsOf: (it) => {
+    const p = lookFor(it, nodeFor(it), it.device_id ? live.get(it.device_id) : undefined);
+    return p.look.t === "switch" ? (it.ports || p.ports || 0) + p.look.sfp : p.look.t === "patch" ? it.ports || p.ports || 24 : 0;
+  } });
+
+  const totalUnits = racks?.reduce((n, r) => n + r.units, 0) ?? 0;
+  const usedU = racks?.reduce((n, r) => n + usedUnits(r), 0) ?? 0;
+  // Anything that moves a port on screen: the racks, each item's place and look (which can change
+  // when its device's model arrives), and the live ports drawn on it.
+  const layoutKey = `${mode}/${face}/${(racks ?? [])
+    .map(
+      (r) =>
+        `${r.id}:${r.units}:${r.width}:${r.items
+          .map((it) => {
+            const node = it.device_id ? byId.get(it.device_id) : undefined;
+            const lv = it.device_id ? live.get(it.device_id) : undefined;
+            return `${it.id}@${it.position}+${it.height}/${it.shelf_id ?? ""}.${it.slot ?? ""}:${lookFor(it, node, lv).id}:${JSON.stringify(it.parts ?? "")}:${it.ports}:${lv ? lv.ports.filter((p) => p.physical).map((p) => p.name).join(".") : ""}`;
+          })
+          .join(",")}`,
+    )
+    .join(";")}`;
+  const typed = wires.filter((w) => w.cable).length;
+  const found = wires.length - typed;
+
+  const rackViews = (racks ?? []).map((r) => (
+    <RackView
+      key={r.id}
+      mgmtFor={mgmtFor}
+      r={r}
+      byId={byId}
+      live={live}
+      U={U_PX}
+      W={rackWidth(r.width)}
+      plugs={plugs}
+      locked={cabling}
+      viewing={mode === "view"}
+      face={face}
+      tints={tints}
+      found={q.trim() && !cabling ? hits : undefined}
+      onTouchDrag={mode === "arrange" ? touchDrag : undefined}
+      onStep={(it, up) => step(r, it, up)}
+      picked={pickedItem?.id}
+      ups={ups}
+      pending={pending?.rack === r.id ? pending : null}
+      onPort={(it, key, iface) => onPort(r, it, key, iface)}
+      dragging={dragging}
+      hover={hover?.rack === r.id ? hover : null}
+      onEdit={() => setRackForm(r)}
+      onItem={(it) => (mode === "view" ? (picked === it.id ? closePicked() : setPicked(it.id)) : setDraft({ id: it.id, init: it }))}
+      onFree={(position) => setDraft({ init: { rack_id: r.id, position, side: face } })}
+      onDragStart={startDrag}
+      onDragEnd={endDrag}
+      onOver={(e) => onOver(e, r)}
+      onLeave={() => setHover(null)}
+      onDrop={(e) => onDrop(e, r)}
+    />
+  ));
+  const overlay = (
+    <CableOverlay
+      wires={seen}
+      all={wires}
+      panels={panels}
+      names={runNames}
+      tips={!pending && !picking}
+      taps={mode === "view"}
+      behind={face === "rear"}
+      itemRack={itemRack}
+      mode={colorMode}
+      layoutKey={layoutKey}
+      interactive={cabling && !pending}
+      active={wireEdit?.key}
+      lit={lit}
+      onWire={onWire}
+    />
+  );
+  // What to mount, to drag onto a rack: beside the racks in View and Arrange (decision 0113).
+  const palette = (
+    <aside className={`card rk-pal ${calling ? "called" : ""}`} ref={palRef} aria-label="Hardware to add">
+      <div className="seg rk-tabs" role="tablist">
+        <button role="tab" aria-pressed={tab === "devices"} aria-selected={tab === "devices"} onClick={() => setTab("devices")}>
+          Your devices
+        </button>
+        <button role="tab" aria-pressed={tab === "hardware"} aria-selected={tab === "hardware"} onClick={() => setTab("hardware")}>
+          Hardware library
+        </button>
+      </div>
+      {tab === "devices" ? (
+        <DeviceList
+          nodes={nodes.filter((n) => !mounted.has(n.id))}
+          lookOf={newFromDevice}
+          onTouchDrag={(e, n) => {
+            const it = newFromDevice(n);
+            touchDrag(e, { what: "new", item: it, offset: it.height - 1 }, n.name || n.mgmt_ip || "device");
+          }}
+          onDrag={(e, n) => {
+            const it = newFromDevice(n);
+            startDrag(e, { what: "new", item: it, offset: it.height - 1 });
+          }}
+          onEnd={endDrag}
+          onMount={(n) => setDraft({ init: newFromDevice(n) })}
+        />
+      ) : (
+        <Library
+          onTouchDrag={(e, p) => touchDrag(e, { what: "new", item: newFromPreset(p), offset: p.height - 1 }, p.name)}
+          onDrag={(e, p) => startDrag(e, { what: "new", item: newFromPreset(p), offset: p.height - 1 })}
+          onEnd={endDrag}
+          onPick={(p) => setDraft({ init: newFromPreset(p) })}
+          gear={{
+            start: (e, g) => startDrag(e, { what: "new", item: newFromGear(g), offset: gearUnits(g) - 1 }),
+            touch: (e, g) => touchDrag(e, { what: "new", item: newFromGear(g), offset: gearUnits(g) - 1 }, gearName(g)),
+            end: endDrag,
+            enabled: !matches(TOUCH),
+          }}
+          onGear={(g) => setDraft({ init: newFromGear(g) })}
+        />
+      )}
+      <p className="rk-hint">
+        {mode === "view"
+          ? touch
+            ? "Hold something for a moment, then drag it onto a rack or a shelf, or tap an empty slot."
+            : "Drag onto a rack or a shelf, or click an empty slot. To move what is already mounted, use Arrange hardware."
+          : touch
+          ? "Hold something for a moment, then drag it onto a rack, or tap an empty slot. Tap anything mounted to change it."
+          : "Drag onto a rack or a shelf, or click an empty slot. Drop something on another item to swap them. Click anything mounted to change it, or move it with the up and down arrow keys."}
+      </p>
+    </aside>
+  );
+  const pickedNode = pickedItem?.device_id ? byId.get(pickedItem.device_id) : undefined;
+  const pendingName = pending ? `${itemName(allItems.get(pending.item), byId)}, ${portText(pending.item, pending.key)}` : "";
+
+  return (
+    <div className="page">
+      <PageBar stream={stream} />
+      <main className="page-body">
+        <PageHeader
+          title="Racks"
+          sub={
+            racks && racks.length > 0
+              ? `${racks.length} rack${racks.length === 1 ? "" : "s"} · ${usedU} of ${totalUnits} U used · ${mounted.size} linked to a device · ${typed} cable${typed === 1 ? "" : "s"}`
+              : "Draw your racks and mount your hardware in them."
+          }
+        >
+          <PortMapMenu />
+          {!cabling && (
+            <>
+              <button onClick={callPalette} disabled={!racks?.length} title="Show the list to drag hardware from">
+                <Icon name="plus" size={16} /> Add hardware
+              </button>
+              <button className="primary" onClick={() => setRackForm("new")}>
+                <Icon name="rack" size={16} /> New rack
+              </button>
+            </>
+          )}
+        </PageHeader>
+        {err && (
+          <p className="error" role="alert">
+            {err}{" "}
+            <button className="linklike" onClick={() => setErr("")}>
+              dismiss
+            </button>
+          </p>
+        )}
+        {toast && (
+          <div className="toast" role="status">
+            <span className="dot dot-up" /> {toast.text}
+            {toast.undo && undo && (
+              <button className="linklike" onClick={() => void undoLast()}>
+                Undo
+              </button>
+            )}
+          </div>
+        )}
+
+        {racks && racks.length > 0 && (
+          <div className="rk-toolbar">
+            <span className="seg rk-mode" role="group" aria-label="Mode">
+              <button aria-pressed={mode === "view"} onClick={() => setMode("view")} title="Look: click hardware for its health, power and cables">
+                <Icon name="eye" size={15} /> View
+              </button>
+              <button aria-pressed={mode === "arrange"} onClick={() => setMode("arrange")} title="Mount, move and edit hardware">
+                <Icon name="rack" size={15} /> Arrange hardware
+              </button>
+              <button aria-pressed={cabling} onClick={() => setMode("cabling")} title="Hardware locked: zoom, pan and patch cables">
+                <Icon name="cable" size={15} /> Cabling
+              </button>
+            </span>
+            <span className="seg" role="group" aria-label="Side of the racks">
+              <button aria-pressed={face === "front"} onClick={() => setFace("front")}>
+                Front
+              </button>
+              <button aria-pressed={face === "rear"} onClick={() => setFace("rear")} title="From behind: patch panel backs, servers' network ports and rear-mounted gear">
+                Rear
+              </button>
+            </span>
+            <button className="small-btn" disabled={!undo} onClick={() => void undoLast()} title={undo ? `Undo: ${undo.what} (Ctrl+Z)` : "Nothing to undo"}>
+              <Icon name="undo" size={15} /> Undo
+            </button>
+            {cabling ? (
+              <>
+                <ZoomControl pz={pz} fitView={fitView} />
+                <span className="seg" role="group" aria-label="Color cables by">
+                  <button aria-pressed={colorMode === "speed"} onClick={() => setColorMode("speed")} title="Color by link speed; line by cable type">
+                    Speed &amp; type
+                  </button>
+                  <button aria-pressed={colorMode === "color"} onClick={() => setColorMode("color")} title="Each cable in its own color">
+                    Cable color
+                  </button>
+                </span>
+                <label className="check">
+                  <input type="checkbox" checked={showFound} onChange={(e) => toggleFound(e.target.checked)} /> Discovered links
+                </label>
+                <span className="spacer" />
+                <span className="muted small rk-hint-inline">
+                  {touch ? "Pinch to zoom · drag to move around · tap a port to patch" : "Scroll to zoom · drag to move around · click a port to patch"}
+                </span>
+              </>
+            ) : (
+              <>
+                <label className="check">
+                  <input type="checkbox" checked={showCables} onChange={(e) => toggleCables(e.target.checked)} /> Show cables
+                </label>
+                {showCables && (
+                  <label className="check">
+                    <input type="checkbox" checked={showFound} onChange={(e) => toggleFound(e.target.checked)} /> Discovered links
+                  </label>
+                )}
+                <label className="rk-color">
+                  Color by
+                  <select value={tinting} onChange={(e) => setTinting(e.target.value as Tinting)}>
+                    {(Object.keys(tintNames) as Tinting[]).map((t) => (
+                      <option key={t} value={t}>
+                        {tintNames[t]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <span className="spacer" />
+                <form className="rk-search rk-findbox" role="search" onSubmit={(e) => (e.preventDefault(), goHit())}>
+                  <Icon name="search" size={15} />
+                  <input type="search" placeholder="Find in the racks" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Find in the racks" title="Name, model, address or rack. Enter goes to the next one." />
+                  {q.trim() && <span className="muted small">{hits.length ? `${hits.length} found` : "none"}</span>}
+                </form>
+              </>
+            )}
+          </div>
+        )}
+        {racks && racks.length === 0 ? (
+          <section className="card empty">
+            <Icon name="rack" size={44} />
+            <h3>No racks yet</h3>
+            <p>Create a rack (a full 19″ rack or a 10″ mini rack), choose how many units it has, then drag your hardware into it.</p>
+            <button className="primary" onClick={() => setRackForm("new")}>
+              <Icon name="plus" size={16} /> Create your first rack
+            </button>
+          </section>
+        ) : (
+          racks &&
+          (cabling ? (
+            <div
+              key="stage"
+              className={`rk-stage ${pending || picking ? "has-pending" : ""} ${picking ? "picking" : ""}`}
+              ref={pz.stage}
+              style={{ height: stageH }}
+              onClick={(e) => {
+                // A click on the empty background (not a port, cable or the panel) puts the cable in hand down.
+                const t = e.target as Element;
+                if (t === e.currentTarget || t === canvasRef.current) {
+                  if (pending) (setPending(null), setExitText(null));
+                }
+              }}
+            >
+              <div className="rk-canvas" ref={pz.canvas}>
+                {overlay}
+                {rackViews}
+              </div>
+              {dockOpen ? (
+                <aside className="rk-dock" data-nopan aria-label="Cabling panel">
+                  {building ? (
+                    <RouteBuilder
+                      start={building.start}
+                      racks={racks}
+                      cables={cables}
+                      byId={byId}
+                      colors={colors}
+                      portChoices={portChoices}
+                      portText={portText}
+                      onPick={onPick}
+                      armed={picking}
+                      onClose={() => (setBuilding(null), onPick(null))}
+                      onDone={async (msg) => {
+                        setBuilding(null);
+                        onPick(null);
+                        await loadRacks();
+                        say(msg);
+                      }}
+                    />
+                  ) : wireEdit && wireEdit.cable ? (
+                    <CableForm
+                      key={wireEdit.key}
+                      wire={wireEdit}
+                      racks={racks}
+                      byId={byId}
+                      suggest={routeSuggestion(wireEdit)}
+                      colors={colors}
+                      ends={[
+                        `${itemName(allItems.get(wireEdit.a.item), byId)}, ${portText(wireEdit.a.item, wireEdit.a.port)}`,
+                        wireEdit.b ? `${itemName(allItems.get(wireEdit.b.item), byId)}, ${portText(wireEdit.b.item, wireEdit.b.port)}` : `leaves the rack: ${wireEdit.exit}`,
+                      ]}
+                      portChoices={portChoices}
+                      portText={portText}
+                      onClose={() => setWireEdit(null)}
+                      onDone={formDone}
+                      onStored={loadRacks}
+                    />
+                  ) : wireEdit && wireEdit.link ? (
+                    <RouteForm
+                      key={`${wireEdit.key}/${wireEdit.via?.panel ?? ""}:${wireEdit.via?.port ?? ""}`}
+                      wire={wireEdit}
+                      via={wireEdit.via}
+                      racks={racks}
+                      cables={cables}
+                      byId={byId}
+                      colors={colors}
+                      portChoices={portChoices}
+                      portText={portText}
+                      onClose={() => setWireEdit(null)}
+                      onDone={formDone}
+                    />
+                  ) : (
+                    <div className="dock-body">
+                      <header className="dock-head">
+                        <h3>{pending ? "Cable in hand" : "Cabling"}</h3>
+                        <button className="icon-btn ghost" onClick={() => setDockOpen(false)} title="Hide this panel" aria-label="Hide panel">
+                          <Icon name="chevronRight" size={16} />
+                        </button>
+                      </header>
+                      {pending ? (
+                        <div className="dock-step">
+                          <p>
+                            From <strong>{pendingName}</strong>.
+                          </p>
+                          <p className="muted">Click the port at the other end, in any rack. Esc cancels.</p>
+                          <button
+                            className="primary"
+                            onClick={() => {
+                              setBuilding({ start: { item: pending.item, port: pending.key } });
+                              setPending(null);
+                            }}
+                          >
+                            Build a full route from here…
+                          </button>
+                          {exitText === null ? (
+                            <button onClick={() => setExitText("")}>It leaves the rack…</button>
+                          ) : (
+                            <form
+                              className="dock-exit"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                leaveRack(exitText);
+                              }}
+                            >
+                              <label>
+                                Where does it go?
+                                <input autoFocus value={exitText} maxLength={80} placeholder="e.g. office wall jack 12, upstairs AP" onChange={(e) => setExitText(e.target.value)} />
+                              </label>
+                              <span className="row">
+                                <button type="submit" className="primary" disabled={!exitText.trim()}>
+                                  Add cable
+                                </button>
+                                <button type="button" onClick={() => setExitText(null)}>
+                                  Back
+                                </button>
+                              </span>
+                            </form>
+                          )}
+                          <button className="linklike" onClick={() => setPending(null)}>
+                            Cancel this cable
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                        <button className="primary rb-open" onClick={() => setBuilding({})}>
+                          <Icon name="cable" size={16} /> New cable route…
+                        </button>
+                        <ol className="dock-how">
+                          <li>Click a free port to pick up a cable, then click the port it goes to.</li>
+                          <li>Click a cable, or a port that has one, to edit, re-plug or remove it.</li>
+                          <li>Click a grey discovered link to say how it really runs (through a patch panel, out of the rack).</li>
+                          <li>
+                            <strong>New cable route</strong> lays a whole run by hand (switch → patch panel → server), for cables that are
+                            plugged in but have no link yet.
+                          </li>
+                        </ol>
+                        </>
+                      )}
+                      <div className="field">
+                        <span className="field-label">New cables</span>
+                        <span className="swatches" role="group" aria-label="New cable color">
+                          {colors.map((c) => (
+                            <button key={c} className="sw" aria-pressed={color === c} title={c} style={{ background: cableHex[c] }} onClick={() => setColor(c)} />
+                          ))}
+                        </span>
+                      </div>
+                      {face === "front" && <div className="field">
+                        <span className="field-label">Patch panel clicks go to its</span>
+                        <span className="seg" role="group" aria-label="Patch panel side">
+                          <button aria-pressed={side === "front"} onClick={() => setSide("front")}>
+                            Front
+                          </button>
+                          <button aria-pressed={side === "back"} onClick={() => setSide("back")}>
+                            Back
+                          </button>
+                        </span>
+                      </div>}
+                      <p className="muted small">
+                        {typed} cable{typed === 1 ? "" : "s"} described{showFound ? ` · ${found} discovered link${found === 1 ? "" : "s"} not routed yet` : ""}.
+                      </p>
+                      <CableLegend mode={colorMode} />
+                    </div>
+                  )}
+                </aside>
+              ) : (
+                <button className="rk-dock-tab" data-nopan onClick={() => setDockOpen(true)} title="Show the cabling panel">
+                  <Icon name="cable" size={16} /> Panel
+                </button>
+              )}
+            </div>
+          ) : (
+            <div key="layout" className={`rk-layout ${pickedItem ? "has-sel" : ""}`}>
+              <div className="rk-racks" ref={fitRacks}>
+                {showCables && overlay}
+                {rackViews}
+              </div>
+
+              {mode === "view" ? (
+                pickedItem ? (
+                  <RackInspector
+                    key={pickedItem.id}
+                    item={pickedItem}
+                    rack={racks.find((r) => r.id === pickedItem.rack_id)!}
+                    node={pickedNode}
+                    preset={lookFor(pickedItem, pickedNode, pickedNode && live.get(pickedNode.id))}
+                    wires={wires}
+                    routeText={(w) => runText(runOf(wires, w, panels), runNames)}
+                    power={power}
+                    ups={pickedNode && ups.get(pickedNode.id)}
+                    mgmt={itemBmc.has(pickedItem.id) ? mgmtFor(pickedItem, lookFor(pickedItem, pickedNode), pickedNode) : undefined}
+                    place={span(pickedItem.position, pickedItem.height)}
+                    endText={(e) => ({ name: itemName(allItems.get(e.item), byId), port: portText(e.item, e.port) })}
+                    onPick={setPicked}
+                    onClose={closePicked}
+                    onEdit={() => setDraft({ id: pickedItem.id, init: pickedItem })}
+                    onMove={() => setMode("arrange")}
+                    onDuplicate={() => duplicate(pickedItem)}
+                  />
+                ) : (
+                  <div className="rk-side">
+                    {palette}
+                    <RackOverview racks={racks} byId={byId} ups={ups} power={power} nameOf={(it) => itemName(it, byId)} onPick={setPicked} />
+                  </div>
+                )
+              ) : (
+                palette
+              )}
+            </div>
+          ))
+        )}
+      </main>
+
+      {rackForm && (
+        <RackForm
+          rack={rackForm === "new" ? null : rackForm}
+          maxUnits={maxUnits}
+          onClose={() => setRackForm(null)}
+          onSave={async (name, units, width) => {
+            await api.addRack(name, units, width);
+            setRackForm(null);
+            await loadRacks();
+            if (mode === "view") setMode("arrange"); // the next step is putting hardware in it
+            say(`Rack “${name}” created.`);
+          }}
+          onStore={async (name, units, width) => {
+            if (rackForm === "new") return;
+            await api.editRack(rackForm.id, name, units, width);
+            await loadRacks();
+          }}
+          onRemove={
+            rackForm === "new"
+              ? undefined
+              : async () => {
+                  const rack = racks?.find((r) => r.id === rackForm.id) ?? rackForm;
+                  if (!window.confirm(removeRackQuestion(rack, cables))) return;
+                  await api.removeRack(rack.id);
+                  setRackForm(null);
+                  await loadRacks();
+                  say(rack.items.some((it) => it.device_id) ? "Rack removed. Its linked devices are back in the list." : "Rack removed.", true);
+                }
+          }
+        />
+      )}
+      {draft && racks && racks.length > 0 && (
+        <ItemForm
+          draft={draft}
+          ctl={draft.id ? itemBmc.get(draft.id) : undefined}
+          racks={racks}
+          nodes={nodes}
+          mounted={mounted}
+          lookOf={newFromDevice}
+          live={live}
+          onDuplicate={(it) => (setDraft(null), duplicate(it))}
+          onClose={() => setDraft(null)}
+          onSave={async (it, ctl) => {
+            const id = draft.id ? (await api.editItem(draft.id, it), draft.id) : (await api.mount(it)).id;
+            await modelToDevice(it, live);
+            const was = draft.id ? itemBmc.get(draft.id) : undefined;
+            if (ctl && ctl !== was) await api.setBmc(ctl, it.device_id ? { host_device_id: it.device_id } : { host_item_id: id });
+            else if (ctl === "" && was) await api.clearBmc(was);
+            setDraft(null);
+            await loadRacks();
+            void loadNodes();
+            say(draft.id ? "Saved." : "Mounted.");
+          }}
+          onStore={async (it, ctl, was) => {
+            if (!draft.id) return;
+            await api.editItem(draft.id, it);
+            await modelToDevice(it, live);
+            if (ctl && ctl !== was) await api.setBmc(ctl, it.device_id ? { host_device_id: it.device_id } : { host_item_id: draft.id });
+            else if (ctl === "" && was) await api.clearBmc(was);
+            await loadRacks();
+            void loadNodes();
+          }}
+          onRemove={
+            draft.id
+              ? async () => {
+                  const it = allItems.get(draft.id!);
+                  const ask = it ? removeItemQuestion(itemName(it, byId), it.id, cables, racks?.find((r) => r.id === it.rack_id)) : "";
+                  if (ask && !window.confirm(ask)) return;
+                  await api.unmount(draft.id!);
+                  setDraft(null);
+                  await loadRacks();
+                  say("Removed from the rack.", true);
+                }
+              : undefined
+          }
+        />
+      )}
+    </div>
+  );
+}
+
+/** Draw the racks at the UI size (1 on ordinary screens, decision 0064), and on a phone
+ * scale them down until the widest fits the screen. A transform, so the cable overlay
+ * keeps measuring true (it reads the scale). */
+function useFitWidth(phone: boolean) {
+  const [el, setEl] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const room = el?.parentElement;
+    if (!el || !room) return;
+    let last = "";
+    const fit = () => {
+      const target = phone ? 1 : uiScale();
+      const key = `${room.clientWidth}/${el.offsetHeight}/${el.childElementCount}/${target}`;
+      if (key === last) return;
+      el.style.width = el.style.transform = el.style.marginBottom = "";
+      const avail = el.clientWidth; // its grid column (the device panel may sit beside it)
+      // Wrap the racks as if the room were already drawn at the UI size.
+      if (target > 1) el.style.width = `${avail / target}px`;
+      // The racks' own extent: the cable overlay keeps the size it was drawn at, so scrollWidth can't tell.
+      const racks = [...el.children].filter((c): c is HTMLElement => c instanceof HTMLElement && c.classList.contains("rk"));
+      const wide = racks.length ? Math.max(...racks.map((c) => c.offsetLeft + c.offsetWidth)) + 2 : el.scrollWidth;
+      const fits = avail / Math.max(1, wide);
+      // A phone shrinks to fit; a desktop never shrinks (wide racks scroll, as they always did).
+      const s = phone ? Math.min(1, fits) : Math.max(1, Math.min(target, fits));
+      if (s !== 1) {
+        el.style.width = `${wide}px`;
+        el.style.transform = `scale(${s})`;
+        el.style.marginBottom = `${Math.round(el.offsetHeight * (s - 1))}px`;
+      } else el.style.width = "";
+      last = `${room.clientWidth}/${el.offsetHeight}/${el.childElementCount}/${target}`;
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(room);
+    ro.observe(el);
+    window.addEventListener("racktopo:uisize", fit);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("racktopo:uisize", fit);
+      el.style.width = el.style.transform = el.style.marginBottom = "";
+    };
+  }, [el, phone]);
+  return setEl;
+}
+
+/** The zoom buttons: the only part of the page that re-renders while zooming. */
+function ZoomControl({ pz, fitView }: { pz: PanZoom; fitView: (how: "all" | "width") => void }) {
+  const s = useZoom(pz);
+  return (
+    <span className="zoomctl" role="group" aria-label="Zoom">
+      <button className="icon-btn ghost" onClick={() => pz.zoomBy(1 / 1.25)} disabled={s <= MIN_ZOOM + 0.001} title="Zoom out (−)" aria-label="Zoom out">
+        −
+      </button>
+      <button className="zoompct" onClick={() => fitView("width")} title="Fit the racks' width">
+        {Math.round(s * 100)}%
+      </button>
+      <button className="icon-btn ghost" onClick={() => pz.zoomBy(1.25)} disabled={s >= MAX_ZOOM - 0.001} title="Zoom in (+)" aria-label="Zoom in">
+        +
+      </button>
+      <button className="ghost small-btn" onClick={() => fitView("all")} title="Show every rack whole (0)">
+        Fit
+      </button>
+    </span>
+  );
+}
+
+function DeviceList({ nodes, lookOf, onDrag, onTouchDrag, onEnd, onMount }: {
+  nodes: TopoNode[];
+  lookOf: (n: TopoNode) => NewItem;
+  onTouchDrag: (e: TouchEvent, n: TopoNode) => void;
+  onDrag: (e: DragEvent, n: TopoNode) => void;
+  onEnd: () => void;
+  onMount: (n: TopoNode) => void;
+}) {
+  const [q, setQ] = useState("");
+  const [all, setAll] = useState(false);
+  const s = q.trim().toLowerCase();
+  const list = nodes
+    .filter((n) => all || s || infraKinds.has(n.kind))
+    .filter((n) => !s || [n.name, n.model_name, n.model, n.vendor, n.mgmt_ip].some((x) => x?.toLowerCase().includes(s)))
+    .sort((a, b) => Number(infraKinds.has(b.kind)) - Number(infraKinds.has(a.kind)) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const hidden = nodes.filter((n) => !infraKinds.has(n.kind)).length;
+  return (
+    <>
+      <div className="rk-search">
+        <Icon name="search" size={15} />
+        <input type="search" placeholder="Find a device (name, model, IP)" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Find a device" />
+      </div>
+      {list.length === 0 ? (
+        <p className="muted small">{q ? "No match." : "Every device is in a rack."}</p>
+      ) : (
+        <ul className="rk-list">
+          {list.map((n) => {
+            const f = lookOf(n);
+            return (
+              <li key={n.id} className="rk-dev" onTouchStart={(e) => onTouchDrag(e, n)} draggable={!matches(TOUCH)} onDragStart={(e) => onDrag(e, n)} onDragEnd={onEnd} title="Drag onto a rack">
+                <Icon name="grip" size={14} className="grip" />
+                <DeviceIcon d={n} className={`node-icon node-${n.kind}`} />
+                <span className="rk-dev-text">
+                  <span className="rk-dev-name">
+                    <span className={`dot dot-${statusOf(n)}`} />
+                    {n.name || n.mgmt_ip || "unnamed"}
+                  </span>
+                  <span className="rk-dev-sub">{f.preset ? presetById.get(f.preset)!.name : n.model_name || n.model || n.mgmt_ip || kindLabel[n.kind]}</span>
+                </span>
+                <span className="u">{f.height}U</span>
+                <button onClick={() => onMount(n)} aria-label={`Mount ${n.name}`}>
+                  Mount
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {!s && hidden > 0 && (
+        <label className="small rk-all">
+          <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> Also show clients and other devices ({hidden}), e.g. a networked UPS, PDU or iDRAC
+        </label>
+      )}
+    </>
+  );
+}
+
+function Library({ gear, onGear, ...looks }: LooksProps & { gear: GearPickerProps["drag"]; onGear: (g: Gear) => void }) {
+  return <GearPicker drag={gear} onPick={onGear} more={(q, category, exact) => <Looks {...looks} q={q} category={category} exact={exact} />} />;
+}
+
+interface LooksProps {
+  onDrag: (e: DragEvent, p: Preset) => void;
+  onTouchDrag: (e: TouchEvent, p: Preset) => void;
+  onEnd: () => void;
+  onPick: (p: Preset) => void;
+}
+
+/** Simple looks, for what has no exact model (hardware.ts). */
+function Looks({ onDrag, onTouchDrag, onEnd, onPick, q, category, exact }: LooksProps & { q: string; category: GearCategory | ""; exact: number }) {
+  const { lib } = useGear();
+  const cat = category === "wifi" ? "network" : category === "computers" || category === "boards" ? "other" : category;
+  const s = q.trim().toLowerCase();
+  const list = presets.filter((p) => !lib.byId.has(exactOf[p.id]?.gear ?? "") && (!cat || p.category === cat || p.category === "mini") && (!s || `${p.vendor ?? ""} ${p.name} ${kindNames[p.kind]}`.toLowerCase().includes(s)));
+  return (
+    <>
+      {list.length > 0 && <h4 className="gear-more">Simple looks, when the exact model isn't here</h4>}
+      <ul className="rk-list lib">
+        {list.map((p) => (
+          <li
+            key={p.id}
+            className="rk-dev"
+            onTouchStart={(e) => onTouchDrag(e, p)}
+            draggable={!matches(TOUCH)}
+            onDragStart={(e) => onDrag(e, p)}
+            onDragEnd={onEnd}
+            onClick={() => onPick(p)}
+            onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onPick(p)}
+            tabIndex={0}
+            role="button"
+            title="Drag onto a rack, or click"
+          >
+            <span className="lib-thumb" aria-hidden="true">
+              <span className="rk-item" style={{ height: Math.min(p.height, 2) * 16 }}>
+                <RackFace
+                  item={{ id: 0, rack_id: 0, kind: p.kind, position: 1, height: Math.min(p.height, 2), preset: p.id, ports: p.ports, label: "" }}
+                  preset={p}
+                  narrow={false}
+                  widthPx={92}
+                  heightPx={Math.min(p.height, 2) * 16}
+                  thumb
+                />
+              </span>
+            </span>
+            <span className="rk-dev-text">
+              <span className="rk-dev-name">{p.vendor ? `${p.vendor} ${p.name}` : p.name}</span>
+              <span className="rk-dev-sub">
+                {kindNames[p.kind]}
+                {p.width === 10 ? " · 10″" : p.width === 0 ? " · 10″ or 19″" : ""}
+              </span>
+            </span>
+            <span className="u">{p.height}U</span>
+          </li>
+        ))}
+        {list.length === 0 && exact === 0 && <li className="muted small">No simple look matches either. Pick “Other device” and type the model.</li>}
+      </ul>
+    </>
+  );
+}
+
+function RackView({ r, byId, live, ups, U, W, plugs, locked, viewing, face, tints, found, onTouchDrag, onStep, picked, pending, onPort, dragging, hover, onEdit, onItem, onFree, onDragStart, onDragEnd, onOver, onLeave, onDrop, mgmtFor }: {
+  r: Rack;
+  mgmtFor: (it: RackItem, p: Preset, node?: TopoNode) => { kind: string; on: boolean; name?: string };
+  byId: Map<string, TopoNode>;
+  live: Map<string, Ports>;
+  U: number;
+  W: number;
+  plugs: Map<number, Map<string, string>>;
+  ups: Map<string, PowerMeter>;
+  locked: boolean; // cabling mode: the hardware stays put, ports take the clicks
+  viewing: boolean; // view mode: a click selects, nothing moves
+  face: Face;
+  tints?: Map<number, Tint>;
+  found?: number[]; // what a search found: the rest fades
+  onTouchDrag?: (e: TouchEvent, d: Drag, label: string) => void;
+  onStep: (it: RackItem, up: boolean) => void;
+  picked?: number; // the item selected in view mode
+  pending: Pending | null;
+  onPort: (it: RackItem, key: string, iface?: string) => void;
+  dragging: number;
+  hover: Aim | null;
+  onEdit: () => void;
+  onItem: (it: RackItem) => void;
+  onFree: (position: number) => void;
+  onDragStart: (e: DragEvent, d: Drag) => void;
+  onDragEnd: () => void;
+  onOver: (e: DragEvent) => void;
+  onLeave: () => void;
+  onDrop: (e: DragEvent) => void;
+}) {
+  const used = usedUnits(r);
+  const rows = Array.from({ length: r.units }, (_, i) => i); // top row first
+  const narrow = r.width === 10;
+  const bayW = W - RAILS;
+  const own = (it: RackItem) => sideOf(it) === face;
+  const lookOf = (it: RackItem) => lookFor(it, it.device_id ? byId.get(it.device_id) : undefined, it.device_id ? live.get(it.device_id) : undefined);
+  // Units with nothing in the way on this side.
+  const taken = new Set<number>();
+  for (const it of r.items) if (!it.shelf_id && (own(it) || fullDepth(it))) for (let u = it.position; u < it.position + it.height; u++) taken.add(u);
+  const covered = (it: RackItem) => r.items.some((o) => o.id !== it.id && !o.shelf_id && own(o) && o.position < it.position + it.height && it.position < o.position + o.height);
+
+  /** One item's box: where it is, what a click, a key and a drag on it do. */
+  const box = (it: RackItem, place: { left?: number; width?: number }, children: ReactNode, extra = "") => {
+    const node = it.device_id ? byId.get(it.device_id) : undefined;
+    const st = node ? statusOf(node) : "";
+    const trouble = node && troubleOf(node, ups.get(node.id));
+    const name = it.label || node?.name || modelText(it, lookOf(it));
+    const tint = tints?.get(it.id);
+    return (
+      <div
+        key={it.id}
+        data-item={it.id}
+        role={locked ? undefined : "button"}
+        tabIndex={locked ? undefined : 0}
+        className={`rk-item ${extra} ${st ? `st-${st}` : ""} ${dragging === it.id ? "dragging" : ""} ${locked ? "locked" : ""} ${viewing ? "viewing" : ""} ${picked === it.id ? "picked" : ""} ${found ? (found.includes(it.id) ? "found" : "missed") : ""}`}
+        aria-pressed={viewing ? picked === it.id : undefined}
+        style={{ bottom: (it.position - 1) * U + (it.shelf_id ? 5 : 1), height: it.height * U - (it.shelf_id ? 7 : 2), ...place, ...(place.left === undefined ? {} : { right: "auto" }) }}
+        draggable={!locked && !viewing && !matches(TOUCH)}
+        onDragStart={(e) => {
+          e.stopPropagation();
+          const rect = e.currentTarget.getBoundingClientRect();
+          const unit = rect.height / it.height; // U on screen, at any scale
+          const offset = Math.min(it.height - 1, Math.max(0, Math.floor((rect.bottom - e.clientY) / unit)));
+          onDragStart(e, { what: "item", item: it, offset });
+        }}
+        onDragEnd={onDragEnd}
+        onTouchStart={onTouchDrag && ((e) => onTouchDrag(e, { what: "item", item: it, offset: 0 }, name))}
+        onClick={() => !locked && onItem(it)}
+        onKeyDown={(e) => {
+          if (locked || e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") (e.preventDefault(), onItem(it));
+          else if (!viewing && !it.shelf_id && (e.key === "ArrowUp" || e.key === "ArrowDown")) (e.preventDefault(), onStep(it, e.key === "ArrowUp"));
+        }}
+        title={`${name} · ${span(it.position, it.height)}${node ? ` · ${st}${trouble && trouble !== st ? `, ${trouble}` : ""}` : ""}${tint ? ` · ${tint.text}` : ""}${locked || viewing ? "" : "\nDrag to move, click to edit"}`}
+      >
+        {children}
+        {tint && (
+          <span className={`rk-tint t-${tint.level}`}>
+            <b>{tint.text}</b>
+          </span>
+        )}
+      </div>
+    );
+  };
+  const faceProps = (it: RackItem) => {
+    const node = it.device_id ? byId.get(it.device_id) : undefined;
+    const p = lookOf(it);
+    return {
+      item: it,
+      preset: p,
+      node,
+      live: it.device_id ? live.get(it.device_id) : undefined,
+      narrow,
+      heightPx: it.height * U - 2,
+      plugs: plugs.get(it.id),
+      selected: pending?.item === it.id ? (face === "front" ? pending.key.replace(/^r(\d+)$/, "$1") : pending.key) : undefined,
+      onPort: locked || it.device_id ? (key: string, iface?: string) => onPort(it, key, iface) : undefined,
+      mgmt: mgmtFor(it, p, node),
+      ups: node && ups.get(node.id),
+    };
+  };
+  /** A shelf's things, side by side to the right of its name (mirrored from behind). */
+  const things = (sh: RackItem) => {
+    const on = onShelf(r, sh.id);
+    const left = Math.round(bayW * SHELF_PLATE);
+    const w = Math.floor((bayW - left - 8) / Math.max(1, on.length));
+    return on.map((it, i) =>
+      box(it, { left: left + (face === "rear" ? on.length - 1 - i : i) * w, width: w - 3 }, <ShelfThing {...faceProps(it)} widthPx={w - 3} heightPx={it.height * U - 7} />, "on-shelf"),
+    );
+  };
+
+  return (
+    <section className={`rk ${narrow ? "mini" : ""} ${locked ? "locked" : ""}`} data-rack={r.id} style={{ width: W }} aria-label={`Rack ${r.name}`}>
+      <div className="rk-head">
+        <h2>{r.name}</h2>
+        <span className="muted">
+          {narrow ? "10″ · " : ""}
+          {r.units}U · {r.units - used} free
+        </span>
+        <span className="rk-tools">
+          {!locked && (
+            <button className="icon-btn ghost" onClick={onEdit} title="Rename, resize or remove this rack" aria-label={`Edit rack ${r.name}`}>
+              <Icon name="edit" size={16} />
+            </button>
+          )}
+        </span>
+      </div>
+      <div className="rk-meter" title={`${used} of ${r.units} U used`}>
+        <span style={{ width: `${(used / r.units) * 100}%` }} />
+      </div>
+      <div className="rk-cab" style={{ ["--u" as string]: `${U}px` }}>
+        <div className="rk-body">
+          {/* Numbered both ways: from the bottom on the left, from the top on the right. */}
+          <div className="rk-nums" aria-hidden="true" title="Counted from the bottom">
+            {rows.map((i) => (
+              <span key={i}>{r.units - i}</span>
+            ))}
+          </div>
+          <div
+            className="rk-bay"
+            style={{ height: r.units * U }}
+            onDragOver={onOver}
+            onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && onLeave()}
+            onDrop={onDrop}
+          >
+            {!locked &&
+              rows
+                .map((i) => r.units - i)
+                .filter((u) => !taken.has(u))
+                .map((u) => (
+                  <button key={u} className="rk-free" style={{ bottom: (u - 1) * U }} onClick={() => onFree(u)} aria-label={`Mount something at U${u} of ${r.name}${face === "rear" ? ", rear" : ""}`}>
+                    + U{u}
+                  </button>
+                ))}
+            {r.items
+              .filter((it) => !it.shelf_id)
+              .flatMap((it) => {
+                const on = r.items.some((x) => x.shelf_id === it.id);
+                if (own(it)) return [box(it, {}, <RackFace {...faceProps(it)} widthPx={bayW - 2} slim={on} />), ...things(it)];
+                if (fullDepth(it) || (it.kind === "patch" && !covered(it))) return [box(it, {}, on ? <RackFace {...faceProps(it)} widthPx={bayW - 2} slim /> : <RackBack {...faceProps(it)} widthPx={bayW - 2} />), ...things(it)];
+                if (covered(it)) return [];
+                // Shallow gear on the other side: only a hint, the units here are free.
+                return [
+                  <div key={it.id} data-item={it.id} className="rk-ghost" style={{ bottom: (it.position - 1) * U + 1, height: it.height * U - 2 }}>
+                    {it.label || (it.device_id && byId.get(it.device_id)?.name) || modelText(it, lookOf(it))} · {sideOf(it) === "rear" ? "on the rear" : "on the front"}
+                  </div>,
+                ];
+              })}
+            {hover && (
+              <div className={`rk-slot ${hover.ok ? "drop-ok" : "drop-bad"}`} style={{ bottom: (hover.position - 1) * U, height: hover.height * U }} aria-hidden="true">
+                {hover.ok && (hover.swap || hover.shelf) && <b>{hover.swap ? "Swap" : "Put on the shelf"}</b>}
+              </div>
+            )}
+          </div>
+          <div className="rk-nums" aria-hidden="true" title="Counted from the top">
+            {rows.map((i) => (
+              <span key={i}>{i + 1}</span>
+            ))}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/** A rack's settings. An existing rack saves by itself; a new one is made with Create, and what was typed is kept
+ *  as a draft until then (decision 0075). */
+function RackForm({ rack, maxUnits, onClose, onSave, onStore, onRemove }: {
+  rack: Rack | null;
+  maxUnits: number;
+  onClose: () => void;
+  /** Create the rack (and close). */
+  onSave: (name: string, units: number, width: number) => Promise<void>;
+  /** Save an existing rack's change, staying open. */
+  onStore: (name: string, units: number, width: number) => Promise<void>;
+  onRemove?: () => Promise<void>;
+}) {
+  const [name, setName] = useState(rack?.name ?? "");
+  const [width, setWidth] = useState<number>(rack?.width ?? 19);
+  const [units, setUnits] = useState(rack?.units ?? 12);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const top = rack ? Math.max(0, ...rack.items.map((it) => it.position + it.height - 1)) : 0;
+  const run = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setErr("");
+    try {
+      await f();
+    } catch (x) {
+      setErr(x instanceof Error ? x.message : String(x));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const valid = name.trim() !== "" && units >= 1 && units <= maxUnits && units >= top;
+  const saver = useSavedValue({ name: name.trim(), units, width }, (v) => onStore(v.name, v.units, v.width), {
+    delay: 800,
+    enabled: !!rack,
+    valid: () => valid,
+  });
+  const draft = useDraft(rack ? null : "rack-new", { name, units, width }, (d) => (setName(d.name), setUnits(d.units), setWidth(d.width)));
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (rack) void saver.flush().then(() => saver.state !== "error" && onClose());
+    else void run(async () => (await onSave(name.trim(), units, width), draft.clear()));
+  };
+  const close = () => {
+    if (rack) void saver.flush();
+    onClose();
+  };
+  return (
+    <Modal title={rack ? `Edit ${rack.name}` : "New rack"} onClose={close}>
+      {draft.restored && <DraftNote onDiscard={() => (draft.clear(), setName(""), setWidth(19), setUnits(12))} />}
+      <form onSubmit={submit}>
+        <div className="form-grid">
+          <label className="wide">
+            Name
+            <input autoFocus value={name} maxLength={80} placeholder="e.g. Main rack, Closet, Desk mini rack" onChange={(e) => setName(e.target.value)} />
+          </label>
+          <div className="wide field">
+            <span className="field-label">Type</span>
+            <span className="choice">
+              <button type="button" aria-pressed={width === 19} onClick={() => setWidth(19)}>
+                <strong>19″ rack</strong>
+                <small>Standard server rack or wall cabinet</small>
+              </button>
+              <button type="button" aria-pressed={width === 10} onClick={() => (setWidth(10), !rack && units > 16 && setUnits(8))}>
+                <strong>10″ mini rack</strong>
+                <small>DeskPi RackMate, GeeekPi, Project Mini Rack</small>
+              </button>
+            </span>
+          </div>
+          <label className="wide">
+            Height in rack units (U)
+            <span className="row" style={{ margin: 0 }}>
+              <input type="number" className="num" min={Math.max(1, top)} max={maxUnits} value={units || ""} onChange={(e) => setUnits(Math.floor(Number(e.target.value)) || 0)} aria-label="Rack units" />
+              <span className="muted small">
+                1 to {maxUnits} U{top > 0 ? ` · at least ${top}U, something is mounted at U${top}` : ""}
+              </span>
+            </span>
+            <span className="presets" role="group" aria-label="Common sizes">
+              {sizes[width]!
+                .filter((p) => p <= maxUnits)
+                .map((p) => (
+                  <button type="button" key={p} aria-pressed={units === p} onClick={() => setUnits(p)} disabled={p < top}>
+                    {p}U
+                  </button>
+                ))}
+            </span>
+          </label>
+        </div>
+        <div className="rack-preview" aria-hidden="true">
+          <span className={`mini ${width === 10 ? "ten" : ""}`}>
+            {Array.from({ length: Math.min(Math.max(units, 1), maxUnits) }, (_, i) => (
+              <i key={i} />
+            ))}
+          </span>
+          <span>
+            {units > 0 ? `${units}U` : "—"} · about {((Math.max(units, 0) * 44.45) / 10).toFixed(0)} cm of mounting space
+          </span>
+        </div>
+        {err && (
+          <p className="error" role="alert">
+            {err}
+          </p>
+        )}
+        <div className="form-actions">
+          {onRemove && (
+            <button
+              type="button"
+              className="danger"
+              disabled={busy}
+              onClick={() => void run(onRemove)}
+            >
+              <Icon name="trash" size={15} /> Remove rack
+            </button>
+          )}
+          <span className="spacer" />
+          {rack ? (
+            <>
+              <SaveStatus state={saver.state} error={saver.error} />
+              {!valid && <span className="warn-text small">Not saved until it has a name and a height that fits.</span>}
+              <button type="submit" className="primary">
+                Done
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" onClick={() => (draft.clear(), onClose())} title="Close and forget what was typed">
+                Discard
+              </button>
+              <button type="submit" className="primary" disabled={busy || !valid}>
+                {busy ? "Saving…" : "Create rack"}
+              </button>
+            </>
+          )}
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+const portLooks = new Set(["switch", "patch", "pdu", "kvm", "pi", "console"]);
+
+/** Hardware in a rack. A mounted item saves by itself (decision 0075); a new one is mounted with Mount. */
+function ItemForm({ draft, ctl: ctl0, racks, nodes, mounted, lookOf, live, onDuplicate, onClose, onSave, onStore, onRemove }: {
+  ctl?: string; // its management controller now
+  draft: Draft;
+  racks: Rack[];
+  nodes: TopoNode[];
+  mounted: Map<string, { rack: Rack; item: RackItem }>;
+  lookOf: (n: TopoNode) => NewItem;
+  live: Map<string, Ports>;
+  onDuplicate: (it: RackItem) => void;
+  onClose: () => void;
+  onSave: (it: RackItemInput, ctl: string | undefined) => Promise<void>; // ctl: "" = none, undefined = unchanged
+  /** Save a mounted item's change, staying open; `was` is its controller before. */
+  onStore: (it: RackItemInput, ctl: string | undefined, was: string | undefined) => Promise<void>;
+  onRemove?: () => Promise<void>;
+}) {
+  const i = draft.init;
+  const [rackId, setRackId] = useState(i.rack_id ?? racks[0]!.id);
+  const [kind, setKind] = useState<RackItemKind>(i.kind ?? "server");
+  const [preset, setPreset] = useState(i.preset ?? "");
+  const [deviceId, setDeviceId] = useState(i.device_id ?? "");
+  const [gearId, setGearId] = useState(i.gear ?? "");
+  const [parts, setParts] = useState<Parts>(i.parts ?? {});
+  const [picking, setPicking] = useState(false);
+  const { lib } = useGear();
+  const [label, setLabel] = useState(i.label ?? "");
+  const [model, setModel] = useState(i.model ?? "");
+  const [ports, setPorts] = useState(i.ports ?? 0);
+  const [height, setHeight] = useState(i.height ?? 1);
+  const [position, setPosition] = useState(i.position ?? 0);
+  const [shelfId, setShelfId] = useState(i.shelf_id ?? 0);
+  const [mountSide, setMountSide] = useState<Face>(i.side ?? "front");
+  const [depth, setDepth] = useState<NonNullable<RackItem["depth"]>>(i.depth ?? "");
+  const [devQ, setDevQ] = useState("");
+  const [ctl, setCtl] = useState(ctl0 ?? "");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const rack = racks.find((r) => r.id === rackId) ?? racks[0]!;
+  const starts = freeStarts(rack, { kind, height, side: mountSide, depth }, draft.id ?? 0);
+  const startsKey = starts.join(",");
+  // Shelves of this rack it could stand on.
+  const holdsThings = !!draft.id && rack.items.some((it) => it.shelf_id === draft.id);
+  const shelves = holdsThings || !canShelve(kind) ? [] : rack.items.filter((it) => it.id !== draft.id && isShelf(it, lookFor(it, it.device_id ? nodes.find((n) => n.id === it.device_id) : undefined).look));
+  const shelf = shelves.find((it) => it.id === shelfId);
+  const full = shelf && shelf.id !== i.shelf_id && onShelf(rack, shelf.id).length >= MAX_ON_SHELF;
+  // Keep the position valid: prefer the clicked or current slot, else the highest free one.
+  useEffect(() => {
+    if (shelf || starts.includes(position)) return;
+    const want = i.position !== undefined ? starts.find((x) => x <= i.position! && x + height - 1 >= i.position!) : undefined;
+    setPosition(want ?? starts[0] ?? 0);
+  }, [startsKey, height, !shelf]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const node = deviceId ? nodes.find((n) => n.id === deviceId) : undefined;
+  const exact = lib.byId.get(gearId);
+  const p = exact ? gearPreset(exact, parts, lib) : lookFor({ kind, preset, height }, node);
+  // The exact model an old look stands for, or the one the device is: offered, never set by itself.
+  const offer = gearId ? undefined : (lib.byId.get(live.get(deviceId)?.faceplate?.gear ?? "") ?? lib.byId.get(exactOf[preset]?.gear ?? ""));
+  const pickGear = (g: Gear, with_: Parts = {}) => {
+    const n = newFromGear(g);
+    const was = exact && gearName(exact);
+    if (!model.trim() || model === was) setModel(gearName(g)); // what the user typed stays
+    setGearId(g.id);
+    setParts(with_);
+    setKind(n.kind);
+    setHeight(n.height);
+    setPorts(n.ports ?? 0);
+    setDepth(n.depth ?? "");
+    setPicking(false);
+  };
+  const choices = presets.filter((x) => fitsWidth(x, rack.width) || x.id === preset);
+  const s = devQ.trim().toLowerCase();
+  const linkable = nodes
+    .filter((n) => n.id === deviceId || !mounted.has(n.id) || mounted.get(n.id)!.item.id === draft.id)
+    .filter((n) => !s || n.id === deviceId || [n.name, n.model_name, n.model, n.vendor, n.mgmt_ip].some((x) => x?.toLowerCase().includes(s)))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+  const pickPreset = (id: string) => {
+    setPreset(id);
+    const np = presetById.get(id);
+    if (np) {
+      setKind(np.kind);
+      setHeight(np.height);
+      setPorts(np.ports ?? 0);
+    }
+  };
+  const pickDevice = (id: string) => {
+    setDeviceId(id);
+    const n = nodes.find((x) => x.id === id);
+    if (n && !draft.id && !preset) {
+      const f = lookOf(n);
+      setKind(f.kind);
+      setPreset(f.preset ?? "");
+      setHeight(f.height);
+      setPorts(f.ports ?? 0);
+    }
+  };
+
+  const placed = !!shelf || (!!position && starts.includes(position));
+  const input: RackItemInput = {
+    rack_id: rackId, kind, preset, device_id: deviceId || undefined, label: label.trim(), model: model.trim(), ports, height, depth, gear: gearId || undefined, parts: gearId ? parts : undefined,
+    ...(shelf ? { position: shelf.position, shelf_id: shelf.id, slot: shelf.id === i.shelf_id ? i.slot : onShelf(rack, shelf.id).length } : { position, side: mountSide }),
+  };
+  const ctlNow = useRef(ctl0 ?? "");
+  const saver = useSavedValue(
+    { input, ctl: hasMgmtPort(p) ? ctl : ctlNow.current },
+    async (v) => {
+      const was = ctlNow.current;
+      await onStore(v.input, v.ctl !== was ? v.ctl : undefined, was || undefined);
+      ctlNow.current = v.ctl;
+    },
+    { delay: 800, enabled: !!draft.id, valid: () => placed && !full },
+  );
+  const close = () => {
+    if (draft.id) void saver.flush();
+    onClose();
+  };
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (draft.id) {
+      await saver.flush();
+      if (saver.state !== "error") onClose();
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    try {
+      await onSave(input, hasMgmtPort(p) && ctl !== (ctl0 ?? "") ? ctl : undefined);
+    } catch (x) {
+      setErr(x instanceof Error ? x.message : String(x));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const preview: RackItem = { id: draft.id ?? 0, rack_id: rackId, kind, preset, device_id: deviceId || undefined, label, model, ports, position: 1, height };
+  const title = draft.id ? `Edit ${label || node?.name || model || p.name}` : node ? `Mount ${node.name}` : "Add hardware";
+
+  return (
+    <Modal title={title} onClose={close}>
+      {picking && <PickStep rack={rack.width === 10 ? 10 : 19} initial={model} onPick={(g) => pickGear(g)} onBack={() => setPicking(false)} />}
+      <form onSubmit={submit} className="item-form" style={picking ? { display: "none" } : undefined}>
+        <div className={`item-preview ${rack.width === 10 ? "mini" : ""}`} aria-hidden="true">
+          <span className="rk-item" style={{ height: Math.min(height, 6) * 30 - 2, width: rack.width === 10 ? 250 : 500 }}>
+            <RackFace
+              item={preview}
+              preset={p}
+              node={node}
+              live={deviceId ? live.get(deviceId) : undefined}
+              narrow={rack.width === 10}
+              widthPx={rack.width === 10 ? 250 : 500}
+              heightPx={Math.min(height, 6) * 30 - 2}
+            />
+          </span>
+        </div>
+        <div className="form-grid">
+          <div className="wide gear-model">
+            {exact ? (
+              <p>
+                <strong>{gearName(exact)}</strong> <span className="muted">{gearLine(exact)}</span>
+              </p>
+            ) : (
+              <p className="muted">{offer ? "A simple look. The exact model shows every port in its place." : "No exact model chosen."}</p>
+            )}
+            <span className="row">
+              {offer && (
+                <button type="button" onClick={() => pickGear(offer, exactOf[preset]?.gear === offer.id ? exactOf[preset]!.parts : {})}>
+                  Use {gearName(offer)}
+                </button>
+              )}
+              <button type="button" onClick={() => setPicking(true)}>
+                {exact ? "Change model" : "Choose an exact model"}
+              </button>
+              {exact && (
+                <button type="button" onClick={() => (setGearId(""), setParts({}))}>
+                  Use a simple look
+                </button>
+              )}
+            </span>
+            {exact && <GearParts gear={exact} parts={parts} onChange={setParts} />}
+          </div>
+          {!exact && (
+            <label className="wide">
+              Looks like
+              <select value={preset} onChange={(e) => pickPreset(e.target.value)} autoFocus={!draft.id}>
+                <option value="">{!preset && p.match && node ? `Automatic: ${p.vendor ? `${p.vendor} ` : ""}${p.name}` : `Default ${kindNames[kind].toLowerCase()} look`}</option>
+                {categories.map((c) => {
+                  const xs = choices.filter((x) => x.category === c.id);
+                  return xs.length ? (
+                    <optgroup key={c.id} label={c.label}>
+                      {xs.map((x) => (
+                        <option key={x.id} value={x.id}>
+                          {x.vendor ? `${x.vendor} ${x.name}` : x.name} · {x.height}U
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null;
+                })}
+              </select>
+            </label>
+          )}
+          <label>
+            <span>
+              Name <span className="muted">(optional)</span>
+            </span>
+            <input value={label} maxLength={80} placeholder={node?.name || "e.g. pve-02, Patch A"} onChange={(e) => setLabel(e.target.value)} />
+          </label>
+          <label>
+            <span>
+              Model <span className="muted">(optional)</span>
+            </span>
+            <input value={model} maxLength={120} placeholder={p.vendor ? `${p.vendor} ${p.name}` : "e.g. Dell PowerEdge R740"} onChange={(e) => setModel(e.target.value)} />
+          </label>
+          <label>
+            Type
+            <select value={kind} onChange={(e) => setKind(e.target.value as RackItemKind)}>
+              {(Object.keys(kindNames) as RackItemKind[]).map((k) => (
+                <option key={k} value={k}>
+                  {kindNames[k]}
+                </option>
+              ))}
+            </select>
+          </label>
+          {portLooks.has(p.look.t) ? (
+            <label>
+              {p.look.t === "pdu" ? "Outlets" : p.look.t === "pi" ? "Boards" : "Ports"}
+              <span className="row" style={{ margin: 0 }}>
+                <input
+                  type="number"
+                  className="num"
+                  min={0}
+                  max={96}
+                  value={ports || p.ports || ""}
+                  placeholder="auto"
+                  onChange={(e) => setPorts(Math.max(0, Math.min(96, Math.floor(Number(e.target.value)) || 0)))}
+                />
+                {p.editPorts && (
+                  <span className="presets inline">
+                    {p.editPorts.map((n) => (
+                      <button type="button" key={n} aria-pressed={(ports || p.ports) === n} onClick={() => setPorts(n)}>
+                        {n}
+                      </button>
+                    ))}
+                  </span>
+                )}
+              </span>
+            </label>
+          ) : (
+            <span />
+          )}
+          <div className="wide field">
+            <span className="field-label">
+              Linked device <span className="muted">(optional: live status{p.look.t === "switch" || p.look.t === "server" ? " and ports" : ""})</span>
+            </span>
+            <span className="row" style={{ margin: 0 }}>
+              <input type="search" placeholder="Filter by name, model or IP" value={devQ} onChange={(e) => setDevQ(e.target.value)} aria-label="Filter devices" style={{ flex: "1 1 150px" }} />
+              <select value={deviceId} onChange={(e) => pickDevice(e.target.value)} style={{ flex: "2 1 220px", minWidth: 0 }} aria-label="Linked device">
+                <option value="">Not linked (offline or not on the network)</option>
+                {linkable.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name || "unnamed"} · {kindLabel[n.kind] ?? n.kind}
+                    {n.mgmt_ip ? ` · ${n.mgmt_ip}` : ""}
+                    {n.vendor ? ` · ${n.vendor}` : ""}
+                  </option>
+                ))}
+              </select>
+            </span>
+            {node && (
+              <span className="muted small">
+                <span className={`dot dot-${statusOf(node)}`} /> {statusText[statusOf(node)]} · <a href={href({ page: "device", id: node.id })}>open device page</a>
+              </span>
+            )}
+          </div>
+          {hasMgmtPort(p) && (
+            <MgmtField
+              kind={bmcKind(p.vendor, model, preset, node?.vendor)}
+              value={ctl}
+              onChange={setCtl}
+              host={{ id: deviceId || undefined, vendor: node?.vendor || p.vendor, model: model || p.name, preset }}
+              nodes={nodes.filter((n) => n.id !== deviceId && (!n.bmc_of || n.id === ctl0) && !mounted.has(n.id))}
+            />
+          )}
+          <label>
+            Rack
+            <select value={rackId} onChange={(e) => (setRackId(Number(e.target.value)), setShelfId(0))}>
+              {racks.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name} ({r.width === 10 ? "10″, " : ""}
+                  {r.units}U)
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Height (U)
+            <input type="number" className="num" min={1} max={rack.units} value={shelf ? shelf.height : height} disabled={!!shelf} title={shelf ? "The shelf's height" : undefined} onChange={(e) => setHeight(Math.max(1, Math.floor(Number(e.target.value)) || 1))} />
+          </label>
+          <label className="wide">
+            Position
+            <select
+              value={shelf ? `s${shelf.id}` : position}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v.startsWith("s")) return setShelfId(Number(v.slice(1)));
+                if (shelfId) setHeight(presetById.get(preset)?.height ?? 1);
+                setShelfId(0);
+                setPosition(Number(v));
+              }}
+              disabled={starts.length === 0 && shelves.length === 0}
+            >
+              {starts.length === 0 && <option value={0}>No {height}U space free in this rack</option>}
+              {shelves.length > 0 && (
+                <optgroup label="On a shelf">
+                  {shelves.map((x) => (
+                    <option key={x.id} value={`s${x.id}`}>
+                      On {itemName(x, new Map(nodes.map((n) => [n.id, n])))}, {span(x.position, x.height)}
+                      {x.id === i.shelf_id ? " (where it is now)" : ""}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="In the rack">
+                {starts.map((x) => (
+                  <option key={x} value={x}>
+                    {span(x, height)}
+                    {draft.id && !i.shelf_id && x === i.position && rackId === i.rack_id && height === i.height && mountSide === (i.side ?? "front") ? " (where it is now)" : ""}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+          </label>
+        {!shelf && (
+          <>
+            <label>
+              Mounted on the
+              <select value={mountSide} onChange={(e) => setMountSide(e.target.value as Face)}>
+                <option value="front">Front rails</option>
+                <option value="rear">Rear rails</option>
+              </select>
+            </label>
+            <label>
+              Depth
+              <select value={depth} onChange={(e) => setDepth(e.target.value as NonNullable<RackItem["depth"]>)}>
+                <option value="">Usual for its type ({fullDepth({ kind }) ? "full" : "shallow"})</option>
+                <option value="full">Full: blocks the other side too</option>
+                <option value="half">Shallow: the other side stays free</option>
+              </select>
+            </label>
+          </>
+        )}
+        </div>
+        {full && <p className="warn-text small">That shelf holds {MAX_ON_SHELF} things already.</p>}
+        {p.width === 10 && rack.width === 19 && <p className="muted small">This is made for 10″ racks; it's drawn full width here.</p>}
+        {err && (
+          <p className="error" role="alert">
+            {err}
+          </p>
+        )}
+        <div className="form-actions">
+          {onRemove && (
+            <button type="button" className="danger" disabled={busy} onClick={() => void onRemove()}>
+              <Icon name="trash" size={15} /> Remove from rack
+            </button>
+          )}
+          <span className="spacer" />
+          {draft.id ? (
+            <>
+              <SaveStatus state={saver.state} error={saver.error} />
+              <button type="button" onClick={() => void saver.flush().then(() => onDuplicate({ ...input, id: draft.id! }))} title="Another one like it, not linked to a device">
+                Duplicate
+              </button>
+              <button type="submit" className="primary">
+                Done
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" onClick={onClose}>
+                Cancel
+              </button>
+              <button type="submit" className="primary" disabled={busy || !placed || !!full}>
+                {busy ? "Saving…" : "Mount"}
+              </button>
+            </>
+          )}
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** An item's management controller (iLO / iDRAC): which device on the network it is. */
+function MgmtField({ kind, value, onChange, host, nodes }: {
+  kind: string;
+  value: string;
+  onChange: (v: string) => void;
+  host: { id?: string; vendor?: string; model?: string; preset?: string };
+  nodes: TopoNode[];
+}) {
+  const choices = controllerCandidates(host, nodes);
+  const name = kind === "BMC" ? "iLO / iDRAC" : kind;
+  const opt = (n: TopoNode) => (
+    <option key={n.id} value={n.id}>
+      {n.name}
+      {n.mgmt_ip && n.mgmt_ip !== n.name ? ` · ${n.mgmt_ip}` : ""}
+      {n.vendor ? ` · ${n.vendor}` : ""}
+    </option>
+  );
+  return (
+    <label className="wide">
+      <span>
+        {name} <span className="muted">(management port: which device on the network it is)</span>
+      </span>
+      <select value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">Not set</option>
+        {choices.some((c) => c.suggested) && <optgroup label="Likely">{choices.filter((c) => c.suggested).map((c) => opt(c.n))}</optgroup>}
+        <optgroup label="Other devices">{choices.filter((c) => !c.suggested).map((c) => opt(c.n))}</optgroup>
+      </select>
+      <span className="muted small">Cables to it are drawn into this server's {name} port, even while the server itself is off.</span>
+    </label>
+  );
+}

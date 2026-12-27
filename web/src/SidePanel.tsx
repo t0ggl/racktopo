@@ -1,0 +1,423 @@
+// The map's side panel for one device: who it is, its live front panel (for
+// anything with ports), its facts, its connections, guests and recent changes.
+import { useEffect, useState } from "react";
+import { api, guestIdShown, guestWord, type DeviceDetail, type DeviceLink, type Ports, type SuggestionDTO, type TopoNode, type WirelessLink } from "./api";
+import { bandText, rateText, signalColor, wifiText } from "./wifi";
+import { ManualDeviceActions, RemoveCableButton } from "./ManualTools";
+import { formatSpeed } from "./edges";
+import { sinceText, timeAgo } from "./time";
+import { href } from "./route";
+import { kindLabel } from "./DeviceNodeView";
+import { DeviceIcon } from "./DevicePicture";
+import { KindIcon } from "./KindIcon";
+import { PortPanel } from "./PortPanel";
+import { speedColor, UNKNOWN_SPEED } from "./cables";
+import { Icon } from "./Icons";
+import { BmcCard, showsBmc } from "./BmcCard";
+import { sourceHelp, sourceName } from "./linkText";
+import { statusOf, statusText } from "./status";
+import { ImpactSection } from "./ImpactCard";
+import { controllerKind, hostName } from "./bmc";
+
+function Connection({ l, onSelect, onChanged }: { l: DeviceLink; onSelect: (id: string) => void; onChanged: () => void }) {
+  const down = l.status === "down";
+  const color = down ? "var(--down)" : l.speed_mbps ? speedColor(l.speed_mbps) : UNKNOWN_SPEED;
+  return (
+    <li className={`sp-link ${down ? "down" : ""}`} style={{ ["--lc" as string]: color }}>
+      <span className="sp-port" title={l.local.label ? `This device's port ${l.local.label}` : "This device's port isn't reported"}>
+        {l.local.label || <span className="muted">—</span>}
+      </span>
+      <span className="sp-wire" aria-hidden="true" />
+      <span className="sp-remote">
+        <button className="linklike" onClick={() => onSelect(l.remote.device_id)}>
+          {l.remote_name}
+        </button>
+        <span className="sp-remote-port">{l.remote.label ? l.remote.label : "port not reported"}</span>
+      </span>
+      <span className="sp-meta">
+        <span className={`sp-speed ${down ? "bad" : ""}`}>{down ? "down" : formatSpeed(l.speed_mbps ?? 0) || "—"}</span>
+        <span className={`src src-${l.source}`} title={[sourceHelp[l.source], ...(l.evidence ?? [])].filter(Boolean).join("\n")}>
+          {sourceName[l.source] ?? l.source}
+        </span>
+        {l.source === "manual" && <RemoveCableButton id={l.id} onDone={onChanged} />}
+      </span>
+    </li>
+  );
+}
+
+/** An access point's Wi-Fi devices; one on the map can be picked. */
+function OnThisAP({ clients, onMap, onSelect }: { clients: WirelessLink[]; onMap: TopoNode[]; onSelect: (id: string) => void }) {
+  const [all, setAll] = useState(false);
+  const here = new Set(onMap.map((n) => n.id));
+  // Those on the map first.
+  const sorted = [...clients].sort((a, b) => Number(here.has(b.device_id)) - Number(here.has(a.device_id)));
+  const shown = all ? sorted : sorted.slice(0, 8);
+  return (
+    <section className="sp-sec">
+      <h3>
+        On Wi-Fi here <span className="count">{clients.length}</span>
+      </h3>
+      <ul className="sp-wifi">
+        {shown.map((w) => (
+          <li key={w.device_id} title={wifiText(w)}>
+            <span className="wifi-dot" style={{ background: signalColor(w.quality) }} aria-hidden="true" />
+            <span className="name">
+              {here.has(w.device_id) ? (
+                <button className="linklike" onClick={() => onSelect(w.device_id)}>
+                  {w.device_name}
+                </button>
+              ) : (
+                <a href={href({ page: "device", id: w.device_id })}>{w.device_name}</a>
+              )}
+            </span>
+            <span className="muted small">
+              {w.band ? `${w.band} GHz · ` : ""}
+              {w.signal_dbm} dBm
+            </span>
+          </li>
+        ))}
+      </ul>
+      {clients.length > 8 && (
+        <button className="linklike small" onClick={() => setAll(!all)}>
+          {all ? "Show fewer" : `Show all ${clients.length}`}
+        </button>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Where a Wi-Fi device is placed on the map (decision 0062): in its access point's Wi-Fi group, taken out of it,
+ * placed by hand, or under its access point as the map places it. onBack: Add back to the Wi-Fi group (out), or
+ * Put back under the access point (placed by hand).
+ */
+export interface WiFiPlace {
+  apName: string;
+  place: "group" | "out" | "hand" | "auto";
+  onBack?: () => void;
+  /** In the group: take it out (the one way to split a group outside editing it). */
+  onTakeOut?: () => void;
+}
+
+const placeText: Record<WiFiPlace["place"], (ap: string) => string> = {
+  group: (ap) => `Part of ${ap}'s Wi-Fi group.`,
+  out: (ap) => `Taken out of ${ap}'s Wi-Fi group: it stays where it was put.`,
+  hand: (ap) => `Placed by hand: it stays there while it's on ${ap}.`,
+  auto: (ap) => `Placed under ${ap}: it follows when it moves to another access point.`,
+};
+
+export function SidePanel({ id, version, nodes, onClose, onSelect, onChanged, onBmcSet, onImpact, arrange, arranged, wifiPlace }: {
+  id: string;
+  version: number;
+  nodes: TopoNode[];
+  onClose: () => void;
+  onSelect: (id: string) => void;
+  onChanged: () => void; // a manual change: reload the map
+  onBmcSet?: (set: { ctl: string; host?: string }) => void; // a controller was given a host
+  onImpact?: () => void; // show what goes down with it on the map
+  // An access point on the map: set out its Wi-Fi devices as its Wi-Fi group (decisions 0059, 0062).
+  arrange?: () => void;
+  arranged?: boolean; // it has a Wi-Fi group
+  // A Wi-Fi device on the map: how it is placed, and how to put it back (decision 0062).
+  wifiPlace?: WiFiPlace;
+}) {
+  const [d, setD] = useState<DeviceDetail | null>(null);
+  const [ports, setPorts] = useState<Ports | null>(null);
+  const [portsErr, setPortsErr] = useState("");
+  const [behind, setBehind] = useState<Map<string, SuggestionDTO>>();
+  const [err, setErr] = useState("");
+  const [mine, setMine] = useState(0);
+  const changed = () => {
+    setMine((x) => x + 1);
+    onChanged();
+  };
+  const hasPorts = (nodes.find((n) => n.id === id)?.ports ?? 0) > 0;
+
+  useEffect(() => {
+    let live = true;
+    api
+      .device(id)
+      .then((x) => live && (setD(x), setErr("")))
+      .catch((e: Error) => live && setErr(e.message));
+    return () => {
+      live = false;
+    };
+  }, [id, version, mine]);
+  useEffect(() => {
+    let live = true;
+    if (!hasPorts) {
+      setPorts(null);
+      setPortsErr("");
+      return;
+    }
+    api
+      .ports(id)
+      .then((p) => live && (setPorts(p), setPortsErr("")))
+      .catch((e: Error) => live && (setPorts(null), setPortsErr(e.message)));
+    // Ports that look like they lead to an unmanaged switch say what is behind them. Without it they say less.
+    api
+      .suggestions()
+      .then((r) => live && setBehind(new Map(r.suggestions.filter((s) => s.state === "open" && s.switch.device_id === id).map((s) => [s.switch.interface, s]))))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [id, version, hasPorts]);
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => e.key === "Escape" && !(e.target as HTMLElement).closest?.("input, select, textarea, .modal") && onClose();
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [onClose]);
+
+  const close = (
+    <button className="close" onClick={onClose} aria-label="Close" title="Close (Esc)">
+      <Icon name="close" size={18} />
+    </button>
+  );
+  if (err) {
+    return (
+      <aside className="panel">
+        {close}
+        <p className="error">{err}</p>
+      </aside>
+    );
+  }
+  if (!d || d.id !== id) {
+    return (
+      <aside className="panel">
+        {close}
+        <div className="sp-skeleton" aria-label="Loading">
+          <i />
+          <i />
+          <i />
+        </div>
+      </aside>
+    );
+  }
+
+  const st = statusOf(d);
+  const model = d.model_name || [d.vendor, d.model || d.model_code].filter(Boolean).join(" ");
+  const ctlKind = d.bmc_of ? controllerKind(d.bmc_of, d) : "";
+  const facts: [string, string | undefined, boolean?][] = [
+    ["Kind", d.bmc_of ? `Management controller (${ctlKind})` : d.guest_kind ? (guestWord[d.guest_kind] ?? d.guest_kind) : (kindLabel[d.kind] ?? d.kind)],
+    ["Management IP", d.mgmt_ip, true],
+    ["Hostname", d.hostname],
+    [d.guest_kind === "app" ? "App" : "OS", [d.os, d.os_version].filter(Boolean).join(" ") || undefined],
+    ["Serial", d.serial, true],
+    ["MAC", d.macs?.[0], true],
+    ["Runs on", d.parent_name],
+    ["Seen by", d.sources.join(", ")],
+    ["First seen", new Date(d.first_seen).toLocaleDateString()],
+    ["Last seen", timeAgo(d.last_seen)],
+  ];
+  const running = d.guests.filter((g) => g.present && g.status === "up").length;
+  const links = [...d.links].sort(
+    (a, b) => (a.local.label || "~").localeCompare(b.local.label || "~", undefined, { numeric: true }) || a.remote_name.localeCompare(b.remote_name),
+  );
+  const down = links.filter((l) => l.status === "down").length;
+  const wifi = d.wireless.find((w) => w.device_id === d.id);
+  const clients = d.wireless.filter((w) => w.ap_id === d.id);
+
+  const management = (
+    <BmcCard
+      d={d}
+      nodes={nodes}
+      onDevice={onSelect}
+      onChanged={(set) => {
+        changed();
+        if (set) onBmcSet?.(set);
+      }}
+    />
+  );
+  const isSwitch = ["switch", "router", "unmanaged"].includes(d.kind);
+  const panel =
+    ports && (ports.faceplate?.groups.length || ports.ports.some((p) => p.physical)) ? (
+      <section className="sp-sec">
+        <h3>
+          {isSwitch ? "Front panel" : "Network ports"} <span className="live-tag">live</span>
+          {ports.faceplate?.approximate && (
+            <span className="badge badge-warn" title="The layout of this model isn't known for certain. Choose the model on the device page.">
+              approximate
+            </span>
+          )}
+        </h3>
+        <PortPanel data={ports} behind={behind} onDevice={onSelect} />
+      </section>
+    ) : portsErr ? (
+      <section className="sp-sec">
+        <h3>Ports</h3>
+        <p className="error small">Couldn't read its ports: {portsErr}</p>
+      </section>
+    ) : null;
+  const details = (
+    <section className="sp-sec">
+      <h3>Details</h3>
+      <dl className="sp-facts">
+        {facts
+          .filter(([, v]) => v)
+          .map(([k, v, mono]) => (
+            <div key={k}>
+              <dt>{k}</dt>
+              <dd className={mono ? "mono" : ""}>{v}</dd>
+            </div>
+          ))}
+      </dl>
+    </section>
+  );
+  const connections = (
+    <section className="sp-sec">
+      <h3>
+        Connections <span className="count">{links.length + (wifi ? 1 : 0)}</span>
+        {down > 0 && <span className="count bad">{down} down</span>}
+      </h3>
+      {links.length === 0 && !wifi ? (
+        <p className="muted">No cables known. Use “Add cable…” for one discovery can't see.</p>
+      ) : (
+        <ul className="sp-links">
+          {wifi && (
+            <li className="sp-link on-wifi" style={{ ["--lc" as string]: signalColor(wifi.quality) }}>
+              <span className="sp-port">
+                <Icon name="wifi" size={13} /> Wi-Fi
+              </span>
+              <span className="sp-wire" aria-hidden="true" />
+              <span className="sp-remote">
+                <button className="linklike" onClick={() => onSelect(wifi.ap_id)}>
+                  {wifi.ap_name}
+                </button>
+                <span className="sp-remote-port">
+                  {bandText(wifi)}
+                  {wifi.channel ? ` · channel ${wifi.channel}` : ""}
+                </span>
+              </span>
+              <span className="sp-meta">
+                <span className="sp-speed" title={rateText(wifi) || undefined}>
+                  {wifi.signal_dbm} dBm
+                </span>
+                <span className="src" title={`Signal as ${wifi.ap_name} hears it, from ${wifi.source}`}>
+                  {wifi.quality}
+                </span>
+              </span>
+            </li>
+          )}
+          {links.map((l) => (
+            <Connection key={l.id} l={l} onSelect={onSelect} onChanged={changed} />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+
+  return (
+    <aside className="panel" aria-label={`${d.name} details`}>
+      {close}
+      <header className="sp-head">
+        {d.bmc_of || d.guest_kind ? (
+          <span className={`sp-icon node-${d.kind} ${d.bmc_of ? "bmc" : ""}`}>
+            <KindIcon kind={d.bmc_of ? "other" : d.kind} />
+          </span>
+        ) : (
+          <DeviceIcon d={d} className={`sp-icon node-${d.kind}`} />
+        )}
+        <div className="sp-title">
+          <h2>{d.name}</h2>
+          <div className="sp-sub">
+            {d.bmc_of && (
+              <>
+                <span className="bmc-tag">{ctlKind}</span> of {hostName(d.bmc_of)} ·{" "}
+              </>
+            )}
+            {[model || d.vendor, d.mgmt_ip].filter(Boolean).join(" · ") || (d.guest_kind ? guestWord[d.guest_kind] : kindLabel[d.kind])}
+          </div>
+        </div>
+      </header>
+      <div className="sp-status">
+        <span className={`pill s-${st}`}>
+          <span className={`dot dot-${st}`} /> {st === "nodata" ? `no data since ${sinceText(d.no_data!.since)}` : statusText[st]}
+        </span>
+        <span className="muted small">seen {timeAgo(d.last_seen)}</span>
+        {d.health_badge && d.health_badge.status !== "unknown" && (
+          <span className={`pill ${d.health_badge.status === "ok" ? "s-up" : d.health_badge.status === "degraded" ? "s-down" : "warn"}`}>
+            health {d.health_badge.status}
+          </span>
+        )}
+      </div>
+      {st === "nodata" && (
+        <p className="small sp-nodata">
+          {d.no_data!.source} doesn't answer: this is what it said last.
+        </p>
+      )}
+      <div className="sp-actions">
+        <a className="button primary" href={href({ page: "device", id: d.id })}>
+          Open device page
+        </a>
+        {!d.guest_kind && <ManualDeviceActions d={d} nodes={nodes} onChanged={changed} onRemoved={() => (onChanged(), onClose())} />}
+        {arrange && (
+          <button onClick={arrange} title={arranged ? "Change how its Wi-Fi group is set out" : "Set out its Wi-Fi devices in a grid by name, kept as its Wi-Fi group"}>
+            {arranged ? "Edit Wi-Fi group" : "Arrange Wi-Fi devices"}
+          </button>
+        )}
+        {wifiPlace?.onBack && wifiPlace.place === "out" && (
+          <button onClick={wifiPlace.onBack} title={`Set it out in ${wifiPlace.apName}'s Wi-Fi group again`}>
+            Add back to {wifiPlace.apName}'s Wi-Fi group
+          </button>
+        )}
+        {wifiPlace?.onTakeOut && (
+          <button onClick={wifiPlace.onTakeOut} title={`It is placed apart from the group and can then be moved on its own; Add back puts it in again`}>
+            Take out of {wifiPlace.apName}'s Wi-Fi group
+          </button>
+        )}
+        {wifiPlace?.onBack && wifiPlace.place === "hand" && (
+          <button onClick={wifiPlace.onBack} title={`Forget where it was put: it is placed under ${wifiPlace.apName} again and follows it`}>
+            Put back under {wifiPlace.apName}
+          </button>
+        )}
+      </div>
+      {wifiPlace && <p className="muted small sp-note">{placeText[wifiPlace.place](wifiPlace.apName)}</p>}
+
+      {/* Of a client, what it is plugged into matters most; of the rest, their ports. */}
+      {d.kind === "client" && connections}
+      {showsBmc(d) && management}
+      {panel}
+      {d.kind !== "client" && connections}
+      {details}
+
+      {clients.length > 0 && <OnThisAP clients={clients} onMap={nodes} onSelect={onSelect} />}
+
+      <ImpactSection deviceId={d.id} refresh={`${version}-${d.last_seen}`} onShow={onImpact} />
+
+      {d.guests.length > 0 && (
+        <section className="sp-sec">
+          <h3>
+            Guests <span className="count">{running}/{d.guests.length} running</span>
+          </h3>
+          <ul className="sp-guests">
+            {d.guests.map((g) => (
+              <li key={g.id} className={g.present && g.status === "up" ? "" : "off"}>
+                <span className={`dot dot-${g.present ? g.status : "gone"}`} />
+                <span className="mono muted">{guestIdShown(g)}</span>
+                <span className="name">{g.name}</span>
+                <span className="tag">{guestWord[g.guest_kind ?? ""] ?? g.guest_kind}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {d.events.length > 0 && (
+        <section className="sp-sec">
+          <h3>Recent changes</h3>
+          <ul className="events compact">
+            {d.events.slice(0, 10).map((e) => (
+              <li key={e.id}>
+                <span className={`ev ev-${e.kind}`}>{e.kind.replace(/_/g, " ")}</span>
+                <span className="ev-sum">{e.summary}</span>
+                <time className="muted">{timeAgo(e.ts)}</time>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {!showsBmc(d) && management}
+    </aside>
+  );
+}

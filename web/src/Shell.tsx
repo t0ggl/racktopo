@@ -1,0 +1,206 @@
+// The app frame: a sidebar with the pinned pages, Settings (every other page is
+// one click from there, decision 0044), the live-update state and log out.
+// Pages report their SSE state with useShellLive so the shell doesn't open a
+// stream of its own.
+import { createContext, useContext, useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { api, type Session } from "./api";
+import { Icon, Logo } from "./Icons";
+import { href, type Route } from "./route";
+import { progressOf, useSetupState } from "./setup";
+import { useAbout, versionLabel } from "./AboutPage";
+import type { NavPage } from "./pages";
+import { SideTabs } from "./SideTabs";
+import { StartPageButton } from "./StartPageButton";
+import { TopBanner } from "./UpdateNotice";
+import { matches } from "./usePhone";
+import { showing } from "./showing";
+import { BackdropProvider, backdropStyle, useBackdrop } from "./backdrop";
+
+type Live = "" | "live" | "connecting" | "reconnecting";
+const LiveContext = createContext<(s: Live) => void>(() => undefined);
+/** The page being shown, for its header's start-page button. */
+const PageContext = createContext<string>("");
+
+/** Report this page's stream state to the sidebar. */
+export function useShellLive(stream: string | undefined) {
+  const set = useContext(LiveContext);
+  useEffect(() => {
+    set((stream ?? "") as Live);
+  }, [stream, set]);
+  useEffect(() => () => set(""), [set]);
+}
+
+/** Kept so pages can say which stream they hold; it draws nothing itself. */
+export function PageBar({ stream }: { stream?: string; current?: string }) {
+  useShellLive(stream);
+  return null;
+}
+
+function load(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function store(key: string, v: string) {
+  try {
+    localStorage.setItem(key, v);
+  } catch {
+    /* storage blocked: the setting lasts for this page only */
+  }
+}
+
+const liveText: Record<Live, string> = { "": "", live: "Live", connecting: "Connecting…", reconnecting: "Reconnecting…" };
+
+/** Where the sidebar is a drawer; the same width as in styles.css. */
+const DRAWER = "(max-width: 860px)";
+
+export function Shell({ route, page, session, onLoggedOut, children }: {
+  route: Route;
+  /** The page shown: the route's, or the start page's for #/. */
+  page: Route["page"];
+  session: Session;
+  onLoggedOut: () => void;
+  children: ReactNode;
+}) {
+  const [live, setLive] = useState<Live>("");
+  const [slim, setSlim] = useState(() => load("racktopo.nav") === "slim");
+  const [open, setOpen] = useState(false); // the drawer, on narrow screens
+  const [arranging, setArranging] = useState(false); // the tabs show their grips and arrows
+  const setup = useSetupState(undefined, !!session.demo);
+  const progress = setup.state && !setup.state.demo ? progressOf(setup.state) : null;
+  const unfinished = !showing && progress !== null && progress.done < progress.total;
+  const reloadSetup = setup.reload;
+
+  useEffect(() => (setOpen(false), setArranging(false)), [route]);
+  useEffect(() => {
+    if (!open) setArranging((on) => on && !matches(DRAWER)); // closing the phone's menu ends it
+  }, [open]);
+  useEffect(reloadSetup, [route.page, reloadSetup]);
+  useEffect(() => {
+    if (!unfinished) return;
+    const t = window.setInterval(reloadSetup, 30000);
+    return () => window.clearInterval(t);
+  }, [unfinished, reloadSetup]);
+  useEffect(() => {
+    if (!open && !arranging) return;
+    const k = (e: KeyboardEvent) => e.key === "Escape" && (setOpen(false), setArranging(false));
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [open, arranging]);
+
+  const toggleSlim = () => {
+    setSlim(!slim);
+    setArranging(false); // there's no room for the arrows in the collapsed sidebar
+    store("racktopo.nav", slim ? "wide" : "slim");
+  };
+  // The device page belongs to the map; it has no entry of its own.
+  const current = page === "device" ? "map" : page;
+  const about = useAbout();
+  const [backdrop, setBackdrop] = useBackdrop();
+  const bgStyle = backdropStyle(backdrop, page);
+  const shellStyle = bgStyle ? ({ "--side-alpha": `${backdrop!.look.side_opacity}%` } as CSSProperties) : undefined;
+
+  return (
+    <LiveContext.Provider value={setLive}>
+      <BackdropProvider set={setBackdrop}>
+        <div className={`shell ${slim ? "slim" : ""} ${open ? "drawer-open" : ""} ${bgStyle ? "has-backdrop" : ""}`} style={shellStyle}>
+          {bgStyle && <div className="app-bg" style={bgStyle} aria-hidden="true" />}
+          <header className="topbar">
+            <button className="icon-btn ghost" onClick={() => setOpen(true)} aria-label="Open the menu">
+              <Icon name="menu" />
+            </button>
+            <a className="brand" href={href({ page: "root" })}>
+              <Logo size={22} /> RackTopo
+            </a>
+            {live && <span className={`live live-${live}`} title="Live updates from the server"><span className="live-dot" /></span>}
+          </header>
+          <div className="scrim" onClick={() => setOpen(false)} aria-hidden="true" />
+
+          <nav className="sidebar" aria-label="Main">
+            <div className="side-head">
+              <a className="brand" href={href({ page: "root" })} title="RackTopo">
+                <Logo />
+                <span className="brand-name">RackTopo</span>
+              </a>
+              {session.demo && (
+                <span className="badge badge-demo side-label" title="Built-in demo lab. Nothing on your network is read.">
+                  demo
+                </span>
+              )}
+              <button className="icon-btn ghost drawer-close" onClick={() => setOpen(false)} aria-label="Close the menu">
+                <Icon name="close" />
+              </button>
+            </div>
+
+            <SideTabs
+              current={current}
+              slim={slim}
+              arranging={arranging}
+              setup={unfinished ? progress : null}
+            />
+
+            <div className="side-foot">
+              {/* Not tabs: fixed, in this order, with Log out last (decision 0049). */}
+              <div className="side-actions">
+                <button className="side-link collapse-btn" onClick={toggleSlim} title={slim ? "Expand the sidebar" : "Collapse the sidebar"} aria-label={slim ? "Expand the sidebar" : "Collapse the sidebar"}>
+                  <Icon name={slim ? "expand" : "collapse"} />
+                  <span className="side-label">Collapse</span>
+                </button>
+                {session.mode === "password" && (
+                  <button className="side-link" onClick={() => api.logout().finally(onLoggedOut)} title="Log out">
+                    <Icon name="logout" />
+                    <span className="side-label">Log out</span>
+                  </button>
+                )}
+              </div>
+              <div className="side-status">
+                {live && (
+                  <span className={`live live-${live}`} title={`Live updates from the server: ${liveText[live].toLowerCase()}`}>
+                    <span className="live-dot" />
+                    <span className="side-label">{liveText[live]}</span>
+                  </span>
+                )}
+                {about && (
+                  <span className="side-version" title="RackTopo, inspired by Rackward">
+                    <span className="side-label">RackTopo {versionLabel(about.version)}</span>
+                  </span>
+                )}
+              </div>
+            </div>
+          </nav>
+
+          <div className="content">
+            {!showing && <TopBanner />}
+            {/* The page itself, not the entry it lights up: a device page isn't the map. */}
+            <PageContext.Provider value={page}>{children}</PageContext.Provider>
+          </div>
+        </div>
+      </BackdropProvider>
+    </LiveContext.Provider>
+  );
+}
+
+/** A page's title row: heading, a short summary and its actions. Pages worth
+ *  opening RackTopo on also get "Make this my start page" here. */
+export function PageHeader({ title, sub, className = "", children }: {
+  title: ReactNode;
+  sub?: ReactNode;
+  className?: string;
+  children?: ReactNode;
+}) {
+  const current = useContext(PageContext);
+  return (
+    <header className={`dev-head ${className}`}>
+      <div className="dev-head-text">
+        <h1>{title}</h1>
+        {sub && <div className="muted dev-head-sub">{sub}</div>}
+      </div>
+      <div className="dev-head-actions">
+        {children}
+        <StartPageButton page={current as NavPage} />
+      </div>
+    </header>
+  );
+}
