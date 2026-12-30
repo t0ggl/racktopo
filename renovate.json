@@ -9,8 +9,8 @@
   "automergeType": "pr",
   "platformAutomerge": true,
   "dockerfile": {
-    "fileMatch": [
-      "(^|/)Dockerfile(\\.[^/]+)?$"
+    "managerFilePatterns": [
+      "/(^|/)Dockerfile(\\.[^/]+)?$/"
     ]
   },
   "packageRules": [
@@ -25,11 +25,11 @@
       "automerge": true
     },
     {
-      "matchPackagePatterns": ["*"],
+      "matchPackageNames": ["/.*/"],
       "semanticCommitType": "chore"
     },
     {
-      "matchPackagePatterns": ["vite*", "@vitejs/*", "tailwindcss", "@tailwindcss/*"],
+      "matchPackageNames": ["/^vite/", "/^@vitejs\\//", "tailwindcss", "/^@tailwindcss\\//"],
       "groupName": "frontend tools"
     }
   ]
