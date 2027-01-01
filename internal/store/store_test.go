@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/t0ggl/racktopo/internal/demo"
+	"github.com/t0ggl/racktopo/internal/gear"
 )
 
 func TestStorePersistenceAcrossReopen(t *testing.T) {
@@ -482,5 +483,89 @@ func TestAssetsWarrantyPersistenceAndLifecycle(t *testing.T) {
 	}
 	if len(rep["items"].([]Map)) != 1 {
 		t.Fatalf("items after deletes = %#v, want 1", rep["items"])
+	}
+}
+
+func TestCustomGearPersistenceAndValidation(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "racktopo.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Validation errors.
+	if _, err := s.SaveCustomGear("BAD SLUG!", gear.OwnGear{Brand: "Acme", Model: "SW1", Kind: "switch", Mount: "rack19", U: 1}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("SaveCustomGear invalid slug err = %v, want ErrInvalid", err)
+	}
+	if _, err := s.SaveCustomGear("acme-sw1", gear.OwnGear{Brand: "", Model: "SW1", Kind: "switch", Mount: "rack19", U: 1}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("SaveCustomGear empty brand err = %v, want ErrInvalid", err)
+	}
+	if _, err := s.SaveCustomGear("acme-sw1", gear.OwnGear{Brand: "Acme", Model: "SW1", Kind: "switch", Mount: "rack19", U: 0}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("SaveCustomGear zero U err = %v, want ErrInvalid", err)
+	}
+
+	own := gear.OwnGear{
+		Brand:    "Acme",
+		Model:    "SW-24",
+		Category: "network",
+		Kind:     "switch",
+		U:        1,
+		Mount:    "rack19",
+		Front: &gear.OwnFace{
+			Checked: true,
+			Groups: []gear.OwnGroup{
+				{Type: "rj45", Speed: "1G", Count: 8, Rows: 2, Order: "even-top", PoE: "poe+"},
+				{Type: "sfp+", Speed: "10G", Count: 2, Gap: 1},
+			},
+		},
+	}
+	saved, err := s.SaveCustomGear("acme-sw-24", own)
+	if err != nil {
+		t.Fatalf("SaveCustomGear: %v", err)
+	}
+	if saved.ID != "my/acme-sw-24" || !saved.Own {
+		t.Fatalf("saved = %+v, want id=my/acme-sw-24 own=true", saved)
+	}
+	if saved.Faces.Front == nil || len(saved.Faces.Front.Lines) != 1 || len(saved.Faces.Front.Lines[0]) != 2 {
+		t.Fatalf("unexpected front layout: %+v", saved.Faces.Front)
+	}
+	if len(saved.Faces.Front.Lines[0][0].Ports) != 8 || len(saved.Faces.Front.Lines[0][1].Ports) != 2 {
+		t.Fatalf("unexpected port counts: %+v", saved.Faces.Front.Lines[0])
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	list, err := s2.ListCustomGear()
+	if err != nil {
+		t.Fatalf("ListCustomGear: %v", err)
+	}
+	if len(list) != 1 || list[0].ID != "my/acme-sw-24" {
+		t.Fatalf("ListCustomGear = %+v, want 1 item my/acme-sw-24", list)
+	}
+
+	gc, err := s2.GetCustomGear("acme-sw-24")
+	if err != nil {
+		t.Fatalf("GetCustomGear: %v", err)
+	}
+	if gc.Front == nil || len(gc.Front.Groups) != 2 || gc.Front.Groups[0].PoE != "poe+" {
+		t.Fatalf("GetCustomGear front groups = %+v, want 2 groups with poe+", gc.Front)
+	}
+
+	if err := s2.DeleteCustomGear("acme-sw-24"); err != nil {
+		t.Fatalf("DeleteCustomGear: %v", err)
+	}
+	if err := s2.DeleteCustomGear("acme-sw-24"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteCustomGear(again) err = %v, want ErrNotFound", err)
+	}
+	if _, err := s2.GetCustomGear("acme-sw-24"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetCustomGear(deleted) err = %v, want ErrNotFound", err)
 	}
 }

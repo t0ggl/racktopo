@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/t0ggl/racktopo/internal/demo"
+	"github.com/t0ggl/racktopo/internal/gear"
 	"github.com/t0ggl/racktopo/internal/store"
 )
 
@@ -714,5 +715,217 @@ func TestAssetsEndpoints(t *testing.T) {
 	rec = doJSON(t, h, http.MethodDelete, "/api/assets/"+devB, nil)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE /api/assets/{device} status = %d, want 204", rec.Code)
+	}
+}
+
+func TestGearCatalogAndCustomGearAPI(t *testing.T) {
+	// Mock NetBox REST server.
+	nb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/dcim/device-types/":
+			if slug := r.URL.Query().Get("slug"); slug != "" {
+				if slug == "usw-pro-24" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"results": []map[string]any{{
+							"id":                       42,
+							"slug":                     "usw-pro-24",
+							"model":                    "USW-Pro-24",
+							"part_number":              "USW-Pro-24",
+							"u_height":                 1,
+							"interface_template_count": 26,
+							"manufacturer":             map[string]any{"name": "Ubiquiti", "slug": "ubiquiti"},
+						}},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+				return
+			}
+			if r.URL.Query().Get("q") == "fail" {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{{
+					"id":                       42,
+					"slug":                     "usw-pro-24",
+					"model":                    "USW-Pro-24",
+					"part_number":              "USW-Pro-24",
+					"u_height":                 1,
+					"interface_template_count": 26,
+					"manufacturer":             map[string]any{"name": "Ubiquiti", "slug": "ubiquiti"},
+				}},
+			})
+		case "/api/dcim/interface-templates/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"name": "eth0", "type": map[string]any{"value": "1000base-t"}},
+					{"name": "eth1", "type": map[string]any{"value": "1000base-t"}},
+					{"name": "sfp0", "type": map[string]any{"value": "10gbase-x-sfpp"}},
+					{"name": "mgmt0", "mgmt_only": true, "type": map[string]any{"value": "1000base-t"}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer nb.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "racktopo.db")
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	h := newMuxWithCatalog("v0.1.0", testAssets(), s, false, &gear.CatalogClient{
+		BaseURL:    nb.URL,
+		HTTPClient: nb.Client(),
+	})
+
+	// Empty GET /api/gear returns non-nil gear and parts arrays.
+	rec := doJSON(t, h, http.MethodGet, "/api/gear", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/gear status = %d", rec.Code)
+	}
+	var listResp struct {
+		Gear  []gear.Gear     `json:"gear"`
+		Parts []gear.GearPart `json:"parts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("GET /api/gear unmarshal: %v", err)
+	}
+	if listResp.Gear == nil || len(listResp.Gear) != 0 || listResp.Parts == nil {
+		t.Fatalf("GET /api/gear = %+v, want empty non-nil arrays", listResp)
+	}
+
+	// POST /api/gear/preview builds socket layout without requiring brand/model.
+	rec = doJSON(t, h, http.MethodPost, "/api/gear/preview", map[string]any{
+		"kind": "switch", "mount": "rack19", "u": 1,
+		"front": map[string]any{
+			"checked": true,
+			"groups": []map[string]any{
+				{"type": "rj45", "speed": "1G", "count": 4},
+				{"type": "sfp+", "speed": "10G", "count": 2, "break": true},
+			},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/gear/preview status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var preview gear.Gear
+	if err := json.Unmarshal(rec.Body.Bytes(), &preview); err != nil {
+		t.Fatalf("preview unmarshal: %v", err)
+	}
+	if preview.Faces.Front == nil || len(preview.Faces.Front.Lines) != 2 {
+		t.Fatalf("preview lines = %+v, want 2 lines", preview.Faces.Front)
+	}
+
+	// Invalid preview input returns 400.
+	rec = doJSON(t, h, http.MethodPost, "/api/gear/preview", map[string]any{
+		"kind": "switch", "mount": "rack19", "u": 1,
+		"front": map[string]any{"checked": true, "groups": []map[string]any{{"type": "rj45", "count": 999}}},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/gear/preview invalid count status = %d, want 400", rec.Code)
+	}
+
+	// PUT /api/gear/my/{slug} validates and persists.
+	rec = doJSON(t, h, http.MethodPut, "/api/gear/my/BAD!", map[string]any{"brand": "Acme", "model": "X", "mount": "rack19", "u": 1})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT /api/gear/my/BAD! status = %d, want 400", rec.Code)
+	}
+
+	rec = doJSON(t, h, http.MethodPut, "/api/gear/my/acme-patch-12", map[string]any{
+		"brand": "Acme", "model": "Patch 12", "kind": "patch", "category": "cabling", "mount": "rack19", "u": 1,
+		"front": map[string]any{"checked": true, "groups": []map[string]any{{"type": "rj45", "count": 12}}},
+		"rear":  map[string]any{"checked": true, "groups": []map[string]any{{"type": "rj45", "count": 12}}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/gear/my/acme-patch-12 status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var saved gear.Gear
+	_ = json.Unmarshal(rec.Body.Bytes(), &saved)
+	if saved.ID != "my/acme-patch-12" || !saved.Own || saved.Faces.Rear != nil {
+		t.Fatalf("unexpected saved patch panel: %+v", saved)
+	}
+
+	// GET /api/gear now includes the saved item.
+	rec = doJSON(t, h, http.MethodGet, "/api/gear", nil)
+	_ = json.Unmarshal(rec.Body.Bytes(), &listResp)
+	if len(listResp.Gear) != 1 || listResp.Gear[0].ID != "my/acme-patch-12" {
+		t.Fatalf("GET /api/gear after save = %+v", listResp.Gear)
+	}
+
+	// GET /api/gear/copy works for custom gear, NetBox gear, missing id, and unknown id.
+	rec = doJSON(t, h, http.MethodGet, "/api/gear/copy", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /api/gear/copy missing id status = %d, want 400", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/gear/copy?id=my/acme-patch-12", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/gear/copy?id=my/acme-patch-12 status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var copied gear.GearCopy
+	_ = json.Unmarshal(rec.Body.Bytes(), &copied)
+	if copied.Front == nil || len(copied.Front.Groups) != 1 || copied.Front.Groups[0].Role != "patch" {
+		t.Fatalf("unexpected copied custom gear: %+v", copied)
+	}
+
+	rec = doJSON(t, h, http.MethodGet, "/api/gear/copy?id=nb/usw-pro-24", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/gear/copy?id=nb/usw-pro-24 status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	copied = gear.GearCopy{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &copied)
+	if copied.NetBox != "usw-pro-24" || copied.Front == nil || copied.Rear == nil {
+		t.Fatalf("unexpected copied NetBox gear: %+v", copied)
+	}
+
+	// GET /api/catalog/search returns results and propagates upstream errors as 502.
+	rec = doJSON(t, h, http.MethodGet, "/api/catalog/search?q=usw&vendor=ubiquiti", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/catalog/search status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var searchResp struct {
+		Types []gear.CatalogEntry `json:"types"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &searchResp)
+	if len(searchResp.Types) != 1 || searchResp.Types[0].Slug != "usw-pro-24" || searchResp.Types[0].Ports != 26 {
+		t.Fatalf("unexpected catalog search response: %+v", searchResp)
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/catalog/search?q=fail", nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("GET /api/catalog/search upstream failure status = %d, want 502", rec.Code)
+	}
+
+	// GET /api/gear/nb/{slug} returns Gear DTO, 404 for unknown, 400 for invalid slug.
+	rec = doJSON(t, h, http.MethodGet, "/api/gear/nb/usw-pro-24", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/gear/nb/usw-pro-24 status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var nbGear gear.Gear
+	_ = json.Unmarshal(rec.Body.Bytes(), &nbGear)
+	if nbGear.ID != "nb/usw-pro-24" || nbGear.Brand != "Ubiquiti" || nbGear.Faces.Front == nil {
+		t.Fatalf("unexpected NetBox gear: %+v", nbGear)
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/gear/nb/missing-model", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/gear/nb/missing-model status = %d, want 404", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/gear/nb/INVALID!", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /api/gear/nb/INVALID! status = %d, want 400", rec.Code)
+	}
+
+	// DELETE /api/gear/my/{slug} returns 204 then 404.
+	rec = doJSON(t, h, http.MethodDelete, "/api/gear/my/acme-patch-12", nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/gear/my/acme-patch-12 status = %d, want 204", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodDelete, "/api/gear/my/acme-patch-12", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE /api/gear/my/acme-patch-12 again status = %d, want 404", rec.Code)
 	}
 }
