@@ -123,6 +123,16 @@ CREATE TABLE IF NOT EXISTS bmcs (
 	host_device_id TEXT,
 	host_item_id INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS assets (
+	device_id TEXT PRIMARY KEY,
+	warranty_status TEXT NOT NULL DEFAULT 'none',
+	warranty_until TEXT NOT NULL DEFAULT '',
+	eol TEXT NOT NULL DEFAULT '',
+	data TEXT NOT NULL DEFAULT '{}',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
 `
 
 // Open opens (or creates) a SQLite database file at path.
@@ -704,6 +714,9 @@ func (s *Store) DeleteDevice(id string) error {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM bmcs WHERE device_id = ? OR host_device_id = ?`, id, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM assets WHERE device_id = ?`, id); err != nil {
 		return err
 	}
 
@@ -1530,6 +1543,340 @@ func attachBMCFields(q querier, devices []Map) error {
 		}
 	}
 
+	return nil
+}
+
+// --- Assets & Warranties ---
+
+const (
+	defaultWarrantyWindowDays = 90
+	defaultAssetCurrency      = "USD"
+)
+
+func evalDateState(dateStr string, today time.Time, windowDays int) (string, *int) {
+	if dateStr == "" {
+		return "none", nil
+	}
+	t, err := time.Parse("2006-01-02", dateStr)
+	if err != nil {
+		return "none", nil
+	}
+	days := int(t.Sub(today).Hours() / 24)
+	if days < 0 {
+		return "ended", &days
+	}
+	if days <= windowDays {
+		return "ending", &days
+	}
+	return "ok", &days
+}
+
+func utcToday() time.Time {
+	now := time.Now().UTC()
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+func validateAssetDate(field, val string) error {
+	if val == "" {
+		return nil
+	}
+	if _, err := time.Parse("2006-01-02", val); err != nil {
+		return fmt.Errorf("%w: %s must be YYYY-MM-DD", ErrInvalid, field)
+	}
+	return nil
+}
+
+func buildAssetDTO(id int64, deviceID, warrantyStatus, warrantyUntil, eol, rawData, createdAt, updatedAt string, today time.Time, dev Map) Map {
+	var data Map
+	_ = json.Unmarshal([]byte(rawData), &data)
+	if data == nil {
+		data = Map{}
+	}
+
+	name, _ := data["name"].(string)
+	if name == "" && dev != nil {
+		name, _ = dev["name"].(string)
+	}
+	status, _ := data["status"].(string)
+	if status == "" {
+		status = "in_use"
+	}
+	vendor, _ := data["vendor"].(string)
+	model, _ := data["model"].(string)
+	serial, _ := data["serial"].(string)
+	seller, _ := data["seller"].(string)
+	purchased, _ := data["purchased"].(string)
+	location, _ := data["location"].(string)
+	bin, _ := data["bin"].(string)
+	note, _ := data["note"].(string)
+	quantity := int(asInt64(data["quantity"]))
+	if quantity <= 0 {
+		quantity = 1
+	}
+
+	wState := warrantyStatus
+	var wDays *int
+	if warrantyUntil != "" {
+		wState, wDays = evalDateState(warrantyUntil, today, defaultWarrantyWindowDays)
+	} else if wState == "" {
+		wState = "none"
+	}
+	eolState, eolDays := evalDateState(eol, today, defaultWarrantyWindowDays)
+
+	item := Map{
+		"id":             id,
+		"device_id":      deviceID,
+		"name":           name,
+		"status":         status,
+		"vendor":         vendor,
+		"model":          model,
+		"serial":         serial,
+		"quantity":       quantity,
+		"purchased":      purchased,
+		"seller":         seller,
+		"warranty_until": warrantyUntil,
+		"eol":            eol,
+		"location":       location,
+		"bin":            bin,
+		"note":           note,
+		"created_at":     createdAt,
+		"updated_at":     updatedAt,
+		"warranty":       wState,
+		"eol_state":      eolState,
+	}
+	if wDays != nil {
+		item["warranty_days"] = *wDays
+	}
+	if eolDays != nil {
+		item["eol_days"] = *eolDays
+	}
+	if price, ok := data["price_cents"]; ok && price != nil {
+		item["price_cents"] = asInt64(price)
+	}
+	if dev != nil {
+		if dn, ok := dev["name"].(string); ok && dn != "" {
+			item["device_name"] = dn
+		}
+		if dk, ok := dev["kind"].(string); ok && dk != "" {
+			item["device_kind"] = dk
+		}
+		if present, ok := dev["present"].(bool); ok && !present {
+			item["device_gone"] = true
+		}
+	}
+	return item
+}
+
+// Assets returns the AssetsReport DTO matching web/src/api.ts.
+func (s *Store) Assets() (Map, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	devs, err := queryMaps(s.db, `SELECT data FROM devices ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	devByID := make(map[string]Map, len(devs))
+	for _, d := range devs {
+		if id, ok := d["id"].(string); ok && id != "" {
+			devByID[id] = d
+		}
+	}
+
+	rows, err := s.db.Query(`SELECT rowid, device_id, warranty_status, warranty_until, eol, data, created_at, updated_at FROM assets ORDER BY device_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	today := utcToday()
+	items := []Map{}
+	warranties := []int64{}
+	endOfLife := []int64{}
+	counts := Map{
+		"warranty_active": 0,
+		"warranty_ending": 0,
+		"warranty_ended":  0,
+		"warranty_none":   0,
+		"eol_soon":        0,
+		"eol_past":        0,
+	}
+	zeroMoney := func() Map {
+		return Map{"cents": int64(0), "count": 0, "units": 0, "unpriced": 0}
+	}
+
+	for rows.Next() {
+		var (
+			id             int64
+			deviceID       string
+			warrantyStatus string
+			warrantyUntil  string
+			eol            string
+			rawData        string
+			createdAt      string
+			updatedAt      string
+		)
+		if err := rows.Scan(&id, &deviceID, &warrantyStatus, &warrantyUntil, &eol, &rawData, &createdAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		item := buildAssetDTO(id, deviceID, warrantyStatus, warrantyUntil, eol, rawData, createdAt, updatedAt, today, devByID[deviceID])
+		items = append(items, item)
+
+		switch item["warranty"] {
+		case "ok":
+			counts["warranty_active"] = counts["warranty_active"].(int) + 1
+		case "ending":
+			counts["warranty_ending"] = counts["warranty_ending"].(int) + 1
+			warranties = append(warranties, id)
+		case "ended":
+			counts["warranty_ended"] = counts["warranty_ended"].(int) + 1
+			warranties = append(warranties, id)
+		default:
+			counts["warranty_none"] = counts["warranty_none"].(int) + 1
+		}
+		switch item["eol_state"] {
+		case "ending":
+			counts["eol_soon"] = counts["eol_soon"].(int) + 1
+			endOfLife = append(endOfLife, id)
+		case "ended":
+			counts["eol_past"] = counts["eol_past"].(int) + 1
+			endOfLife = append(endOfLife, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return Map{
+		"items":                items,
+		"totals":               Map{"in_use": zeroMoney(), "spare": zeroMoney(), "owned": zeroMoney(), "retired": zeroMoney(), "all": zeroMoney()},
+		"warranties":           warranties,
+		"end_of_life":          endOfLife,
+		"locations":            []Map{},
+		"bins":                 []Map{},
+		"untracked":            []Map{},
+		"devices":              []Map{},
+		"warranty_window_days": defaultWarrantyWindowDays,
+		"counts":               counts,
+		"currency":             defaultAssetCurrency,
+		"today":                today.Format("2006-01-02"),
+	}, nil
+}
+
+// UpsertAsset creates or updates the asset and warranty record for a device.
+func (s *Store) UpsertAsset(input Map) (Map, error) {
+	deviceID, _ := input["device_id"].(string)
+	if deviceID == "" {
+		return nil, fmt.Errorf("%w: device_id is required", ErrInvalid)
+	}
+
+	status, _ := input["status"].(string)
+	switch status {
+	case "", "in_use", "spare", "retired":
+		if status == "" {
+			status = "in_use"
+		}
+	default:
+		return nil, fmt.Errorf("%w: invalid status %q", ErrInvalid, status)
+	}
+
+	warrantyUntil, _ := input["warranty_until"].(string)
+	if err := validateAssetDate("warranty_until", warrantyUntil); err != nil {
+		return nil, err
+	}
+	eol, _ := input["eol"].(string)
+	if err := validateAssetDate("eol", eol); err != nil {
+		return nil, err
+	}
+
+	warrantyStatus, _ := input["warranty"].(string)
+	switch warrantyStatus {
+	case "", "none", "ok", "ending", "ended":
+		if warrantyStatus == "" {
+			warrantyStatus = "none"
+		}
+	default:
+		return nil, fmt.Errorf("%w: invalid warranty status %q", ErrInvalid, warrantyStatus)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	dev, err := getMapTx(tx, `SELECT data FROM devices WHERE id = ?`, deviceID)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	createdAt := now
+	var existingRaw string
+	err = tx.QueryRow(`SELECT data, created_at FROM assets WHERE device_id = ?`, deviceID).Scan(&existingRaw, &createdAt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	data := Map{}
+	if existingRaw != "" {
+		_ = json.Unmarshal([]byte(existingRaw), &data)
+	}
+	for _, field := range []string{"name", "vendor", "model", "serial", "quantity", "purchased", "price_cents", "seller", "location", "bin", "note"} {
+		if v, ok := input[field]; ok {
+			if v == nil {
+				delete(data, field)
+			} else {
+				data[field] = v
+			}
+		}
+	}
+	data["status"] = status
+
+	b, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	rawData := string(b)
+
+	if _, err := tx.Exec(`
+		INSERT INTO assets (device_id, warranty_status, warranty_until, eol, data, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(device_id) DO UPDATE SET
+			warranty_status = excluded.warranty_status,
+			warranty_until = excluded.warranty_until,
+			eol = excluded.eol,
+			data = excluded.data,
+			updated_at = excluded.updated_at
+	`, deviceID, warrantyStatus, warrantyUntil, eol, rawData, createdAt, now); err != nil {
+		return nil, err
+	}
+
+	var id int64
+	if err := tx.QueryRow(`SELECT rowid FROM assets WHERE device_id = ?`, deviceID).Scan(&id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return buildAssetDTO(id, deviceID, warrantyStatus, warrantyUntil, eol, rawData, createdAt, now, utcToday(), dev), nil
+}
+
+// DeleteAsset removes the asset record for a device.
+func (s *Store) DeleteAsset(deviceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.Exec(`DELETE FROM assets WHERE device_id = ?`, deviceID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
 	return nil
 }
 

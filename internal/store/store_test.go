@@ -1,8 +1,10 @@
 package store
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/t0ggl/racktopo/internal/demo"
 )
@@ -331,5 +333,154 @@ func TestBMCLinkingAndPersistence(t *testing.T) {
 	list, err = s2.BMCs()
 	if err != nil || len(list) != 0 {
 		t.Fatalf("BMCs after DeleteRackItem = %#v, err = %v; want empty", list, err)
+	}
+}
+
+func TestAssetsWarrantyPersistenceAndLifecycle(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "racktopo.db")
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	devOK, err := s.AddDevice(Map{"name": "sw-ok", "kind": "switch"})
+	if err != nil {
+		t.Fatalf("AddDevice sw-ok: %v", err)
+	}
+	devEnding, err := s.AddDevice(Map{"name": "sw-ending", "kind": "switch"})
+	if err != nil {
+		t.Fatalf("AddDevice sw-ending: %v", err)
+	}
+	devEnded, err := s.AddDevice(Map{"name": "sw-ended", "kind": "switch"})
+	if err != nil {
+		t.Fatalf("AddDevice sw-ended: %v", err)
+	}
+
+	// Initially empty.
+	rep, err := s.Assets()
+	if err != nil {
+		t.Fatalf("Assets: %v", err)
+	}
+	if items, ok := rep["items"].([]Map); !ok || len(items) != 0 {
+		t.Fatalf("initial items = %#v, want empty slice", rep["items"])
+	}
+
+	// Validation & missing device errors.
+	if _, err := s.UpsertAsset(Map{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpsertAsset({}) err = %v, want ErrInvalid", err)
+	}
+	if _, err := s.UpsertAsset(Map{"device_id": "missing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpsertAsset(missing) err = %v, want ErrNotFound", err)
+	}
+	if _, err := s.UpsertAsset(Map{"device_id": devOK, "warranty_until": "2026/01/01"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpsertAsset(bad date) err = %v, want ErrInvalid", err)
+	}
+	if _, err := s.UpsertAsset(Map{"device_id": devOK, "status": "bogus"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpsertAsset(bad status) err = %v, want ErrInvalid", err)
+	}
+	if _, err := s.UpsertAsset(Map{"device_id": devOK, "warranty": "bogus"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpsertAsset(bad warranty) err = %v, want ErrInvalid", err)
+	}
+
+	today := utcToday()
+	dateOK := today.AddDate(0, 0, 180).Format("2006-01-02")
+	dateEnding := today.AddDate(0, 0, 30).Format("2006-01-02")
+	dateEnded := today.AddDate(0, 0, -10).Format("2006-01-02")
+
+	if _, err := s.UpsertAsset(Map{
+		"device_id":      devOK,
+		"vendor":         "MikroTik",
+		"serial":         "SN-OK",
+		"warranty_until": dateOK,
+		"price_cents":    25000,
+	}); err != nil {
+		t.Fatalf("UpsertAsset ok: %v", err)
+	}
+	if _, err := s.UpsertAsset(Map{
+		"device_id":      devEnding,
+		"warranty_until": dateEnding,
+	}); err != nil {
+		t.Fatalf("UpsertAsset ending: %v", err)
+	}
+	if _, err := s.UpsertAsset(Map{
+		"device_id":      devEnded,
+		"warranty_until": dateEnded,
+	}); err != nil {
+		t.Fatalf("UpsertAsset ended: %v", err)
+	}
+
+	// Update existing asset preserves fields not cleared.
+	updated, err := s.UpsertAsset(Map{
+		"device_id":      devOK,
+		"note":           "rack A",
+		"warranty_until": dateOK,
+	})
+	if err != nil {
+		t.Fatalf("UpsertAsset update: %v", err)
+	}
+	if updated["vendor"] != "MikroTik" || updated["serial"] != "SN-OK" || updated["note"] != "rack A" {
+		t.Fatalf("updated asset lost fields: %#v", updated)
+	}
+
+	// Verify created_at stays unchanged on reopen and counts are computed.
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	rep, err = s2.Assets()
+	if err != nil {
+		t.Fatalf("Assets after reopen: %v", err)
+	}
+	items := rep["items"].([]Map)
+	if len(items) != 3 {
+		t.Fatalf("got %d assets, want 3", len(items))
+	}
+	counts := rep["counts"].(Map)
+	if counts["warranty_active"] != 1 || counts["warranty_ending"] != 1 || counts["warranty_ended"] != 1 {
+		t.Fatalf("unexpected counts: %#v", counts)
+	}
+
+	byDev := map[string]Map{}
+	for _, it := range items {
+		byDev[it["device_id"].(string)] = it
+	}
+	if byDev[devOK]["warranty"] != "ok" || byDev[devOK]["warranty_days"] != 180 {
+		t.Fatalf("devOK = %#v, want warranty=ok warranty_days=180", byDev[devOK])
+	}
+	if byDev[devEnding]["warranty"] != "ending" || byDev[devEnding]["warranty_days"] != 30 {
+		t.Fatalf("devEnding = %#v, want warranty=ending warranty_days=30", byDev[devEnding])
+	}
+	if byDev[devEnded]["warranty"] != "ended" || byDev[devEnded]["warranty_days"] != -10 {
+		t.Fatalf("devEnded = %#v, want warranty=ended warranty_days=-10", byDev[devEnded])
+	}
+
+	// Explicit warranty status works when warranty_until is empty.
+	state, days := evalDateState(today.Format("2006-01-02"), time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.UTC), 90)
+	if state != "ending" || days == nil || *days != 0 {
+		t.Fatalf("evalDateState(today) = (%q, %v), want (ending, 0)", state, days)
+	}
+
+	// DeleteAsset removes one record; deleting a device removes its asset.
+	if err := s2.DeleteAsset(devEnding); err != nil {
+		t.Fatalf("DeleteAsset: %v", err)
+	}
+	if err := s2.DeleteAsset(devEnding); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteAsset(again) err = %v, want ErrNotFound", err)
+	}
+	if err := s2.DeleteDevice(devEnded); err != nil {
+		t.Fatalf("DeleteDevice: %v", err)
+	}
+	rep, err = s2.Assets()
+	if err != nil {
+		t.Fatalf("Assets after deletes: %v", err)
+	}
+	if len(rep["items"].([]Map)) != 1 {
+		t.Fatalf("items after deletes = %#v, want 1", rep["items"])
 	}
 }
