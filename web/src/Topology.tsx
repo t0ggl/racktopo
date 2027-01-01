@@ -7,9 +7,10 @@ import {
   Panel,
   ReactFlow,
   SelectionMode,
+  NodeChangeset,
   useNodesState,
-  useStore,
-  useStoreApi,
+  useReactFlowStoreApi,
+  useViewportStore,
   ViewportPortal,
   type NodeChange,
   type NodeTypes,
@@ -438,9 +439,9 @@ export function Topology({ device, onLoggedOut }: { device?: string; onLoggedOut
   const [picking, setPicking] = useState(false);
   const pickingRef = useRef(false);
   pickingRef.current = picking;
-  const flowStore = useStoreApi();
-  const far = useStore((s) => s.transform[2] < FAR);
-  const tiny = useStore((s) => s.transform[2] < TINY);
+  const { optionsStore: flowStore } = useReactFlowStoreApi();
+  const far = useViewportStore((s) => s.transform[2] < FAR);
+  const tiny = useViewportStore((s) => s.transform[2] < TINY);
   // How picked devices are set out (rows or columns, how many, the gaps), and, once Line up has been
   // pressed, where they stood before: changing the settings then sets them out again from there, live.
   const [grid, setGrid] = useState<Grid>(savedGrid);
@@ -1315,7 +1316,8 @@ export function Topology({ device, onLoggedOut }: { device?: string; onLoggedOut
   // While dragging, move devices to the snapped spot instead of exactly under
   // the pointer (see snap.ts). Keyboard moves are left alone.
   const onChanges = useCallback(
-    (all: NodeChange<DeviceNode>[]) => {
+    (changeset: NodeChangeset<DeviceNode>) => {
+      const all = changeset.toArray();
       // Who is picked is kept here, and the nodes follow it (shownNodes): React Flow's own
       // select changes are read and not passed on, or the nodes would fight over it.
       const picks = all.filter((c) => c.type === "select");
@@ -1340,7 +1342,7 @@ export function Topology({ device, onLoggedOut }: { device?: string; onLoggedOut
         const keyed = changes.flatMap((c) => (c.type === "position" && c.position && !c.dragging ? [c.id] : []));
         if (keyed.length > 0) (movedByKey(keyed), setLined(null));
       }
-      if (!drag.current || !inst || lead?.type !== "position" || !lead.position) return onNodesChange(changes);
+      if (!drag.current || !inst || lead?.type !== "position" || !lead.position) return onNodesChange(new NodeChangeset(changes));
       const box = (id: string, p: Point): Box => {
         const m = inst.getInternalNode(id)?.measured;
         return { ...p, w: m?.width ?? NODE_W, h: m?.height ?? NODE_H };
@@ -1361,12 +1363,14 @@ export function Topology({ device, onLoggedOut }: { device?: string; onLoggedOut
       const dy = to.y - lead.position.y;
       setGuides({ lines: lead.dragging ? to.guides : [], px: 1 / zoom });
       onNodesChange(
-        moved.map((c) => {
-          if (c.type !== "position" || !c.position) return c;
-          const position = { x: c.position.x + dx, y: c.position.y + dy };
-          drag.current?.set(c.id, position);
-          return { ...c, position };
-        }),
+        new NodeChangeset(
+          moved.map((c) => {
+            if (c.type !== "position" || !c.position) return c;
+            const position = { x: c.position.x + dx, y: c.position.y + dy };
+            drag.current?.set(c.id, position);
+            return { ...c, position };
+          }),
+        ),
       );
     },
     [onNodesChange, movedByKey],
@@ -2248,7 +2252,6 @@ export function Topology({ device, onLoggedOut }: { device?: string; onLoggedOut
             onNodeDragStart={onDragStart}
             onNodeDragStop={onDragStop}
             nodeDragThreshold={5}
-            nodeClickDistance={5}
             onNodeClick={(e, n) => {
               setPicked(null);
               if (n.data.fold && !picking && !editing) return (setSelected(null), setOpenFold(n.data.fold.id));

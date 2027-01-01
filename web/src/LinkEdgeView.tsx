@@ -6,7 +6,7 @@
 // clicking it opens the full card (MapTools.tsx).
 
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { BaseEdge, EdgeLabelRenderer, useInternalNode, useStore, type EdgeProps, type InternalNode } from "@xyflow/react";
+import { BaseEdge, EdgeLabelRenderer, useInternalNode, useViewportStore, type EdgeProps, type InternalNode } from "@xyflow/react";
 import { noDataText } from "./status";
 import { formatSpeed, midText, type BundleEdge, type LinkEdge, type LinkEdgeData, type MgmtEdge, type WifiEdge } from "./edges";
 import { bandText, rateText, signalColor } from "./wifi";
@@ -188,9 +188,9 @@ export function BundleEdgeView({ data }: EdgeProps<BundleEdge>) {
 
 /** open: it can be used (a clicked cable's card), not only read. */
 export function Tip({ at, color, open, children }: { at: { x: number; y: number }; color: string; open?: boolean; children: ReactNode }) {
-  const [tx, ty, zoom] = useStore((s) => s.transform);
-  const mapW = useStore((s) => s.width);
-  const mapH = useStore((s) => s.height);
+  const [tx, ty, zoom] = useViewportStore((s) => s.transform);
+  const mapW = useViewportStore((s) => s.width);
+  const mapH = useViewportStore((s) => s.height);
   const ref = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   useLayoutEffect(() => {
