@@ -253,8 +253,8 @@ export function RacksPage({ target, onLoggedOut }: { target: Extract<Route, { pa
     };
   }, [linked, scan]);
   const stream = useStream({
-    onEvents: () => void loadNodes(),
-    onCycle: () => (void loadNodes(), setScan((s) => s + 1)),
+    onEvents: () => (void loadRacks(), void loadNodes()),
+    onCycle: () => (void loadRacks(), void loadNodes(), setScan((s) => s + 1)),
     onError: () => undefined,
   });
 
