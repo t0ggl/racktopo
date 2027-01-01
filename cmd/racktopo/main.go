@@ -31,6 +31,10 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
+	if errors.Is(err, store.ErrInvalid) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 }
 
@@ -457,6 +461,53 @@ func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Ha
 		writeJSON(w, http.StatusOK, map[string]int64{"removed": removed})
 	})
 
+	// BMCs
+	mux.HandleFunc("GET /api/bmcs", func(w http.ResponseWriter, _ *http.Request) {
+		list, err := s.BMCs()
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"bmcs": list})
+	})
+	mux.HandleFunc("PUT /api/bmcs/{device}", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			HostDeviceID string `json:"host_device_id"`
+			HostItemID   *int64 `json:"host_item_id"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		hasDev := body.HostDeviceID != ""
+		hasItem := body.HostItemID != nil
+		if hasDev == hasItem {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide exactly one of host_device_id or host_item_id"})
+			return
+		}
+		var itemID int64
+		if hasItem {
+			itemID = *body.HostItemID
+			if itemID <= 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host_item_id must be positive"})
+				return
+			}
+		}
+		device := r.PathValue("device")
+		if err := s.SetBMC(device, body.HostDeviceID, itemID); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"device_id": device})
+	})
+	mux.HandleFunc("DELETE /api/bmcs/{device}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.ClearBMC(r.PathValue("device")); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	// Placeholder read-only endpoints expected by the shared shell
 	mux.HandleFunc("GET /api/faceplates", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -495,9 +546,6 @@ func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Ha
 			"kinds":      []any{},
 			"categories": []any{},
 		})
-	})
-	mux.HandleFunc("GET /api/bmcs", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"bmcs": []any{}})
 	})
 	mux.HandleFunc("GET /api/alerts", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{

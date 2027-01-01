@@ -25,6 +25,9 @@ type Map = map[string]any
 // ErrNotFound is returned when a requested record does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrInvalid is returned when a request contains invalid input.
+var ErrInvalid = errors.New("invalid input")
+
 // LayoutPosition represents a node position update sent by PUT /api/layout.
 type LayoutPosition struct {
 	DeviceID string   `json:"device_id"`
@@ -113,6 +116,12 @@ CREATE TABLE IF NOT EXISTS rack_undo (
 CREATE TABLE IF NOT EXISTS settings (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bmcs (
+	device_id TEXT PRIMARY KEY,
+	host_device_id TEXT,
+	host_item_id INTEGER
 );
 `
 
@@ -305,6 +314,9 @@ func (s *Store) Topology() (Map, error) {
 			n["sources"] = []string{"manual"}
 		}
 	}
+	if err := attachBMCFields(s.db, nodes); err != nil {
+		return nil, err
+	}
 
 	return Map{
 		"nodes":       nodes,
@@ -492,14 +504,28 @@ func (s *Store) SetWiFiGroupOut(ap, deviceID string, out bool) error {
 func (s *Store) Devices() ([]Map, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return queryMaps(s.db, `SELECT data FROM devices ORDER BY id`)
+	devs, err := queryMaps(s.db, `SELECT data FROM devices ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	if err := attachBMCFields(s.db, devs); err != nil {
+		return nil, err
+	}
+	return devs, nil
 }
 
 // Device returns a single device by ID.
 func (s *Store) Device(id string) (Map, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return getMap(s.db, `SELECT data FROM devices WHERE id = ?`, id)
+	dev, err := getMap(s.db, `SELECT data FROM devices WHERE id = ?`, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := attachBMCFields(s.db, []Map{dev}); err != nil {
+		return nil, err
+	}
+	return dev, nil
 }
 
 // DevicePorts returns the Ports DTO for a device.
@@ -677,6 +703,9 @@ func (s *Store) DeleteDevice(id string) error {
 	if _, err := tx.Exec(`DELETE FROM ports WHERE device_id = ?`, id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM bmcs WHERE device_id = ? OR host_device_id = ?`, id, id); err != nil {
+		return err
+	}
 
 	links, err := queryMapsTx(tx, `SELECT data FROM links`)
 	if err != nil {
@@ -848,6 +877,9 @@ func (s *Store) DeleteRack(id int64) error {
 	if _, err := tx.Exec(`DELETE FROM rack_cables WHERE a_item IN (SELECT id FROM rack_items WHERE rack_id = ?) OR b_item IN (SELECT id FROM rack_items WHERE rack_id = ?)`, id, id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM bmcs WHERE host_item_id IN (SELECT id FROM rack_items WHERE rack_id = ?)`, id); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM racks WHERE id = ?`, id); err != nil {
 		return err
 	}
@@ -1017,6 +1049,9 @@ func (s *Store) DeleteRackItem(id int64) error {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM rack_cables WHERE a_item = ? OR b_item = ?`, id, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM bmcs WHERE host_item_id = ?`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM rack_items WHERE id = ?`, id); err != nil {
@@ -1270,6 +1305,232 @@ func (s *Store) UndoRack(id int64) (string, error) {
 		return "", err
 	}
 	return what, nil
+}
+
+// --- BMCs ---
+
+type bmcRow struct {
+	deviceID     string
+	hostDeviceID sql.NullString
+	hostItemID   sql.NullInt64
+}
+
+func loadBMCRows(q querier) ([]bmcRow, error) {
+	rows, err := q.Query(`SELECT device_id, host_device_id, host_item_id FROM bmcs ORDER BY device_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []bmcRow
+	for rows.Next() {
+		var r bmcRow
+		if err := rows.Scan(&r.deviceID, &r.hostDeviceID, &r.hostItemID); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// BMCs returns all persisted BMC controller-to-host mappings.
+func (s *Store) BMCs() ([]Map, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := loadBMCRows(s.db)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Map, 0, len(rows))
+	for _, r := range rows {
+		m := Map{"device_id": r.deviceID}
+		if r.hostDeviceID.Valid && r.hostDeviceID.String != "" {
+			m["host_device_id"] = r.hostDeviceID.String
+		}
+		if r.hostItemID.Valid && r.hostItemID.Int64 > 0 {
+			m["host_item_id"] = r.hostItemID.Int64
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// SetBMC links a controller device to either a host device ID or a host rack item ID.
+func (s *Store) SetBMC(deviceID, hostDeviceID string, hostItemID int64) error {
+	if deviceID == "" {
+		return fmt.Errorf("%w: device id is required", ErrInvalid)
+	}
+	hasDev := hostDeviceID != ""
+	hasItem := hostItemID > 0
+	if hasDev == hasItem {
+		return fmt.Errorf("%w: provide exactly one of host_device_id or host_item_id", ErrInvalid)
+	}
+	if hasDev && hostDeviceID == deviceID {
+		return fmt.Errorf("%w: device cannot be its own BMC", ErrInvalid)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := getMapTx(tx, `SELECT data FROM devices WHERE id = ?`, deviceID); err != nil {
+		return err
+	}
+
+	if hasDev {
+		if _, err := getMapTx(tx, `SELECT data FROM devices WHERE id = ?`, hostDeviceID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM bmcs WHERE host_device_id = ? AND device_id != ?`, hostDeviceID, deviceID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO bmcs (device_id, host_device_id, host_item_id) VALUES (?, ?, NULL)`, deviceID, hostDeviceID); err != nil {
+			return err
+		}
+	} else {
+		var exists int
+		if err := tx.QueryRow(`SELECT 1 FROM rack_items WHERE id = ?`, hostItemID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM bmcs WHERE host_item_id = ? AND device_id != ?`, hostItemID, deviceID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO bmcs (device_id, host_device_id, host_item_id) VALUES (?, NULL, ?)`, deviceID, hostItemID); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+// ClearBMC removes the BMC mapping for a controller device without deleting either device.
+func (s *Store) ClearBMC(deviceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.Exec(`DELETE FROM bmcs WHERE device_id = ?`, deviceID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func attachBMCFields(q querier, devices []Map) error {
+	if len(devices) == 0 {
+		return nil
+	}
+	rows, err := loadBMCRows(q)
+	if err != nil || len(rows) == 0 {
+		return err
+	}
+
+	byID := make(map[string]Map, len(devices))
+	for _, d := range devices {
+		if id, ok := d["id"].(string); ok && id != "" {
+			delete(d, "bmc")
+			delete(d, "bmc_of")
+			byID[id] = d
+		}
+	}
+
+	fetchDev := func(id string) (Map, bool) {
+		if d, ok := byID[id]; ok {
+			return d, true
+		}
+		d, err := getMap(q, `SELECT data FROM devices WHERE id = ?`, id)
+		if err != nil {
+			return nil, false
+		}
+		return d, true
+	}
+
+	for _, r := range rows {
+		// Controller side: set bmc_of.
+		if ctl, ok := byID[r.deviceID]; ok {
+			if r.hostDeviceID.Valid && r.hostDeviceID.String != "" {
+				hid := r.hostDeviceID.String
+				if host, hok := fetchDev(hid); hok {
+					name, _ := host["name"].(string)
+					if name == "" {
+						name = hid
+					}
+					bmcOf := Map{
+						"device_id": hid,
+						"name":      name,
+					}
+					if v, ok := host["vendor"].(string); ok && v != "" {
+						bmcOf["vendor"] = v
+					}
+					ctl["bmc_of"] = bmcOf
+				}
+			} else if r.hostItemID.Valid && r.hostItemID.Int64 > 0 {
+				iid := r.hostItemID.Int64
+				if it, iok := getMap(q, `SELECT data FROM rack_items WHERE id = ?`, iid); iok == nil {
+					name, _ := it["label"].(string)
+					if name == "" {
+						name, _ = it["model"].(string)
+					}
+					bmcOf := Map{
+						"item_id": iid,
+						"name":    name,
+					}
+					if k, ok := it["kind"].(string); ok && k != "" {
+						bmcOf["item_kind"] = k
+					}
+					if p, ok := it["preset"].(string); ok && p != "" {
+						bmcOf["item_preset"] = p
+					}
+					ctl["bmc_of"] = bmcOf
+				}
+			}
+		}
+
+		// Host side: set bmc.
+		if r.hostDeviceID.Valid && r.hostDeviceID.String != "" {
+			if host, ok := byID[r.hostDeviceID.String]; ok {
+				if ctl, cok := fetchDev(r.deviceID); cok {
+					name, _ := ctl["name"].(string)
+					if name == "" {
+						name = r.deviceID
+					}
+					status := "unknown"
+					if present, ok := ctl["present"].(bool); ok && !present {
+						status = "gone"
+					} else if st, ok := ctl["status"].(string); ok && (st == "up" || st == "down" || st == "unknown") {
+						status = st
+					}
+					ref := Map{
+						"device_id": r.deviceID,
+						"name":      name,
+						"status":    status,
+					}
+					if v, ok := ctl["vendor"].(string); ok && v != "" {
+						ref["vendor"] = v
+					}
+					if ip, ok := ctl["mgmt_ip"].(string); ok && ip != "" {
+						ref["mgmt_ip"] = ip
+					}
+					host["bmc"] = ref
+				}
+			}
+		}
+	}
+
+	return nil
 }
 
 // --- UI Settings ---
