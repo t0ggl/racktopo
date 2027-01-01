@@ -195,18 +195,53 @@ func Build() Dataset {
 		{"id": 6, "a_item": 105, "a_port": "p12", "b_item": 111, "b_port": "nic", "color": "purple", "label": "UPS NMC", "media": "copper", "speed_mbps": 100},
 	}
 
+	nodeNames := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		nodeNames[n["id"].(string)] = n["name"].(string)
+	}
+	deviceLinks := make(map[string][]Map, len(nodes))
+	for _, l := range links {
+		a := l["a"].(Map)
+		b := l["b"].(Map)
+		aid := a["device_id"].(string)
+		bid := b["device_id"].(string)
+		for _, pair := range []struct {
+			id           string
+			local, remote Map
+			remoteID     string
+		}{
+			{aid, a, b, bid},
+			{bid, b, a, aid},
+		} {
+			dl := Map{
+				"id": pair.id + ":" + l["id"].(string), "source": l["source"], "confidence": l["confidence"],
+				"status": l["status"], "speed_mbps": l["speed_mbps"], "a": a, "b": b,
+				"first_seen": l["first_seen"], "last_seen": l["last_seen"],
+				"local": pair.local, "remote": pair.remote, "remote_name": nodeNames[pair.remoteID],
+			}
+			deviceLinks[pair.id] = append(deviceLinks[pair.id], dl)
+		}
+	}
+
 	devices := make(map[string]Map, len(nodes))
 	ports := make(map[string]Map, len(nodes))
 	for _, n := range nodes {
 		id := n["id"].(string)
+		dl := deviceLinks[id]
+		if dl == nil {
+			dl = []Map{}
+		}
 		devices[id] = Map{
 			"id": id, "name": n["name"], "kind": n["kind"], "vendor": n["vendor"],
 			"model": n["model"], "model_name": n["model_name"], "mgmt_ip": n["mgmt_ip"],
 			"status": n["status"], "present": true, "source": "demo", "sources": []string{"demo"},
 			"manual_fields": []string{}, "first_seen": now, "last_seen": now,
+			"wireless": []Map{}, "interfaces": []Map{}, "addresses": []Map{},
+			"links": dl, "guests": []Map{}, "events": []Map{}, "services": []Map{}, "health": []Map{},
 		}
 		ports[id] = Map{
-			"device_id": id, "layout": nil, "ports": []Map{}, "interfaces": []Map{},
+			"device_id": id, "name": n["name"], "kind": n["kind"],
+			"faceplate": nil, "ports": []Map{}, "unattached": []Map{},
 		}
 	}
 

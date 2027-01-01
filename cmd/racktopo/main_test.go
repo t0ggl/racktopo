@@ -61,7 +61,7 @@ func TestDemoAPIEndpoints(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	h := newMux("v0.1.0", testAssets(), s, true)
 
-	for _, ep := range []string{"/api/session", "/api/topology", "/api/racks", "/api/devices/sw-core", "/api/devices/sw-core/ports", "/api/faceplates", "/api/gear", "/api/settings"} {
+	for _, ep := range []string{"/api/session", "/api/topology", "/api/racks", "/api/devices/sw-core", "/api/devices/sw-core/ports", "/api/faceplates", "/api/gear", "/api/settings", "/api/ipam"} {
 		rec := doJSON(t, h, http.MethodGet, ep, nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200", ep, rec.Code)
@@ -69,6 +69,14 @@ func TestDemoAPIEndpoints(t *testing.T) {
 		var v any
 		if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
 			t.Fatalf("GET %s invalid JSON: %v", ep, err)
+		}
+		if ep == "/api/ipam" {
+			obj := v.(map[string]any)
+			for _, field := range []string{"subnets", "outside", "conflicts", "vlans", "switches"} {
+				if _, ok := obj[field].([]any); !ok {
+					t.Fatalf("GET /api/ipam missing array field %q", field)
+				}
+			}
 		}
 	}
 
