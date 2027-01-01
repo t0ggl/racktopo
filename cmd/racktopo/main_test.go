@@ -61,7 +61,7 @@ func TestDemoAPIEndpoints(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	h := newMux("v0.1.0", testAssets(), s, true)
 
-	for _, ep := range []string{"/api/session", "/api/topology", "/api/racks", "/api/devices/sw-core", "/api/devices/sw-core/ports", "/api/faceplates", "/api/gear", "/api/settings", "/api/ipam"} {
+	for _, ep := range []string{"/api/session", "/api/topology", "/api/racks", "/api/devices/sw-core", "/api/devices/sw-core/ports", "/api/faceplates", "/api/gear", "/api/settings", "/api/ipam", "/api/sources", "/api/bmcs", "/api/alerts"} {
 		rec := doJSON(t, h, http.MethodGet, ep, nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200", ep, rec.Code)
@@ -76,6 +76,28 @@ func TestDemoAPIEndpoints(t *testing.T) {
 				if _, ok := obj[field].([]any); !ok {
 					t.Fatalf("GET /api/ipam missing array field %q", field)
 				}
+			}
+		}
+		if ep == "/api/alerts" {
+			obj := v.(map[string]any)
+			for _, field := range []string{"incidents", "targets", "tests", "rules"} {
+				if _, ok := obj[field].([]any); !ok {
+					t.Fatalf("GET /api/alerts missing array field %q", field)
+				}
+			}
+		}
+		if ep == "/api/sources" {
+			obj := v.(map[string]any)
+			for _, field := range []string{"sources", "kinds", "categories"} {
+				if _, ok := obj[field].([]any); !ok {
+					t.Fatalf("GET /api/sources missing array field %q", field)
+				}
+			}
+		}
+		if ep == "/api/bmcs" {
+			obj := v.(map[string]any)
+			if _, ok := obj["bmcs"].([]any); !ok {
+				t.Fatalf("GET /api/bmcs missing array field %q", "bmcs")
 			}
 		}
 	}
