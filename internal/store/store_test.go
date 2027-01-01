@@ -1,0 +1,149 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/t0ggl/racktopo/internal/demo"
+)
+
+func TestStorePersistenceAcrossReopen(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "racktopo.db")
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	devID, err := s.AddDevice(Map{"name": "core-sw", "kind": "switch", "ports": 24})
+	if err != nil {
+		t.Fatalf("AddDevice: %v", err)
+	}
+
+	anchor := "ap-1"
+	w := 320.0
+	saved, skipped, err := s.SaveLayout(LayoutUpdate{
+		Positions: []LayoutPosition{{DeviceID: devID, X: 120, Y: 240, Anchor: &anchor}},
+		Cards:     []LayoutCard{{DeviceID: devID, W: &w, Look: []string{"no-drives"}}},
+	})
+	if err != nil {
+		t.Fatalf("SaveLayout: %v", err)
+	}
+	if saved != 2 || len(skipped) != 0 {
+		t.Fatalf("SaveLayout = (%d, %v), want (2, [])", saved, skipped)
+	}
+
+	rackID, err := s.AddRack("Lab Rack", 42, 19)
+	if err != nil {
+		t.Fatalf("AddRack: %v", err)
+	}
+	itemID, err := s.AddRackItem(Map{"rack_id": rackID, "kind": "switch", "label": "core-sw", "position": 40, "height": 1, "side": "front"})
+	if err != nil {
+		t.Fatalf("AddRackItem: %v", err)
+	}
+	cableID, err := s.AddRackCable(Map{"a_item": itemID, "a_port": "1", "exit": "Wall", "color": "blue"})
+	if err != nil {
+		t.Fatalf("AddRackCable: %v", err)
+	}
+	if err := s.SaveSettings(Map{"default_page": "racks"}); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen from disk and verify everything persisted.
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	dev, err := s2.Device(devID)
+	if err != nil {
+		t.Fatalf("Device after reopen: %v", err)
+	}
+	pos, _ := dev["position"].(map[string]any)
+	if pos["x"] != float64(120) || pos["y"] != float64(240) {
+		t.Fatalf("persisted position = %v, want (120, 240)", pos)
+	}
+	if dev["anchor"] != anchor {
+		t.Fatalf("persisted anchor = %v, want %q", dev["anchor"], anchor)
+	}
+
+	racksDTO, err := s2.Racks()
+	if err != nil {
+		t.Fatalf("Racks after reopen: %v", err)
+	}
+	racks := racksDTO["racks"].([]Map)
+	if len(racks) != 1 || racks[0]["name"] != "Lab Rack" {
+		t.Fatalf("persisted racks = %v, want 1 Lab Rack", racks)
+	}
+	items := racks[0]["items"].([]Map)
+	if len(items) != 1 || asInt64(items[0]["id"]) != itemID {
+		t.Fatalf("persisted items = %v, want item %d", items, itemID)
+	}
+	cables := racksDTO["cables"].([]Map)
+	if len(cables) != 1 || asInt64(cables[0]["id"]) != cableID {
+		t.Fatalf("persisted cables = %v, want cable %d", cables, cableID)
+	}
+
+	cfg, err := s2.Settings()
+	if err != nil {
+		t.Fatalf("Settings after reopen: %v", err)
+	}
+	if cfg["default_page"] != "racks" {
+		t.Fatalf("persisted default_page = %v, want racks", cfg["default_page"])
+	}
+}
+
+func TestDemoUndoAndSwap(t *testing.T) {
+	s, err := OpenDemo(demo.Build())
+	if err != nil {
+		t.Fatalf("OpenDemo: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.DeleteRack(1); err != nil {
+		t.Fatalf("DeleteRack: %v", err)
+	}
+	dto, err := s.Racks()
+	if err != nil {
+		t.Fatalf("Racks: %v", err)
+	}
+	if len(dto["racks"].([]Map)) != 1 {
+		t.Fatalf("expected 1 rack after delete, got %d", len(dto["racks"].([]Map)))
+	}
+	undo, ok := dto["undo"].(Map)
+	if !ok {
+		t.Fatalf("expected undo metadata, got %T", dto["undo"])
+	}
+	if _, err := s.UndoRack(asInt64(undo["id"])); err != nil {
+		t.Fatalf("UndoRack: %v", err)
+	}
+	dto, err = s.Racks()
+	if err != nil {
+		t.Fatalf("Racks after undo: %v", err)
+	}
+	if len(dto["racks"].([]Map)) != 2 {
+		t.Fatalf("expected 2 racks after undo, got %d", len(dto["racks"].([]Map)))
+	}
+
+	if err := s.SwapRackItems(103, 105); err != nil {
+		t.Fatalf("SwapRackItems: %v", err)
+	}
+	dto, _ = s.Racks()
+	var pos103, pos105 int64
+	for _, it := range dto["racks"].([]Map)[0]["items"].([]Map) {
+		switch asInt64(it["id"]) {
+		case 103:
+			pos103 = asInt64(it["position"])
+		case 105:
+			pos105 = asInt64(it["position"])
+		}
+	}
+	if pos103 != 20 || pos105 != 22 {
+		t.Fatalf("after swap positions = (103:%d, 105:%d), want (20, 22)", pos103, pos105)
+	}
+}

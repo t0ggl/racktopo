@@ -19,9 +19,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6d
 RUN apk add --no-cache make
 WORKDIR /src
 
-COPY Makefile go.mod ./
-# Include go.sum when dependencies are added:
-# COPY go.sum ./
+COPY Makefile go.mod go.sum ./
 RUN make install-backend
 
 COPY cmd ./cmd
