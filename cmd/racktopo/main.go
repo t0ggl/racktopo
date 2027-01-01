@@ -2,15 +2,20 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/t0ggl/racktopo/internal/demo"
+	"github.com/t0ggl/racktopo/internal/store"
 	"github.com/t0ggl/racktopo/web"
 )
 
@@ -20,8 +25,25 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func newMux(version string, assets fs.FS) http.Handler {
-	data := demo.Build()
+func writeStoreErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(r.Body)
+	return dec.Decode(dst)
+}
+
+func parseID(r *http.Request) (int64, error) {
+	return strconv.ParseInt(r.PathValue("id"), 10, 64)
+}
+
+func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -32,12 +54,12 @@ func newMux(version string, assets fs.FS) http.Handler {
 		_, _ = w.Write([]byte(version + "\n"))
 	})
 
-	// map and rack read-only demo endpoints for Map & Racks
+	// Session & metadata
 	mux.HandleFunc("GET /api/session", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"mode":          "none",
 			"authenticated": true,
-			"demo":          true,
+			"demo":          demoMode,
 		})
 	})
 	mux.HandleFunc("GET /api/about", func(w http.ResponseWriter, _ *http.Request) {
@@ -50,30 +72,355 @@ func newMux(version string, assets fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/setup", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"done": true})
 	})
+
+	// Topology & map layout
 	mux.HandleFunc("GET /api/topology", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, data.Topology)
+		topo, err := s.Topology()
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, topo)
 	})
-	mux.HandleFunc("GET /api/racks", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, data.Racks)
+	mux.HandleFunc("PUT /api/layout", func(w http.ResponseWriter, r *http.Request) {
+		var req store.LayoutUpdate
+		if err := decodeJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		saved, skipped, err := s.SaveLayout(req)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"saved": saved, "skipped": skipped})
+	})
+	mux.HandleFunc("PUT /api/wifi-groups/{ap}", func(w http.ResponseWriter, r *http.Request) {
+		var cfg store.Map
+		if err := decodeJSON(r, &cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		if err := s.SaveWiFiGroup(r.PathValue("ap"), cfg); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"saved": true})
+	})
+	mux.HandleFunc("DELETE /api/wifi-groups/{ap}", func(w http.ResponseWriter, r *http.Request) {
+		deleted, err := s.DeleteWiFiGroup(r.PathValue("ap"))
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
+	})
+	mux.HandleFunc("PUT /api/wifi-groups/{ap}/out", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			DeviceID string `json:"device_id"`
+			Out      bool   `json:"out"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		if err := s.SetWiFiGroupOut(r.PathValue("ap"), body.DeviceID, body.Out); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"saved": true})
+	})
+
+	// Devices & manual links
+	mux.HandleFunc("GET /api/devices", func(w http.ResponseWriter, _ *http.Request) {
+		list, err := s.Devices()
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"devices": list})
+	})
+	mux.HandleFunc("POST /api/devices", func(w http.ResponseWriter, r *http.Request) {
+		var input store.Map
+		if err := decodeJSON(r, &input); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		id, err := s.AddDevice(input)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"id": id})
 	})
 	mux.HandleFunc("GET /api/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		dev, ok := data.Devices[id]
-		if !ok {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "device not found"})
+		dev, err := s.Device(r.PathValue("id"))
+		if err != nil {
+			writeStoreErr(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, dev)
 	})
-	mux.HandleFunc("GET /api/devices/{id}/ports", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("PUT /api/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Manual store.Map `json:"manual"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
 		id := r.PathValue("id")
-		p, ok := data.Ports[id]
-		if !ok {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "device not found"})
+		if body.Manual == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing manual fields"})
+			return
+		}
+		if err := s.EditDevice(id, body.Manual); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"id": id})
+	})
+	mux.HandleFunc("DELETE /api/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.DeleteDevice(r.PathValue("id")); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /api/devices/{id}/ports", func(w http.ResponseWriter, r *http.Request) {
+		p, err := s.DevicePorts(r.PathValue("id"))
+		if err != nil {
+			writeStoreErr(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, p)
 	})
+	mux.HandleFunc("POST /api/links", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			A store.Map `json:"a"`
+			B store.Map `json:"b"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		id, err := s.AddLink(body.A, body.B)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"id": id})
+	})
+	mux.HandleFunc("DELETE /api/links/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.DeleteLink(r.PathValue("id")); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	// Racks, items, cables, routes, undo
+	mux.HandleFunc("GET /api/racks", func(w http.ResponseWriter, _ *http.Request) {
+		racks, err := s.Racks()
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, racks)
+	})
+	mux.HandleFunc("POST /api/racks", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name  string `json:"name"`
+			Units int    `json:"units"`
+			Width int    `json:"width"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		id, err := s.AddRack(body.Name, body.Units, body.Width)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+	})
+	mux.HandleFunc("PUT /api/racks/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := parseID(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid rack id"})
+			return
+		}
+		var body struct {
+			Name  string `json:"name"`
+			Units int    `json:"units"`
+			Width int    `json:"width"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		if err := s.EditRack(id, body.Name, body.Units, body.Width); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int64{"id": id})
+	})
+	mux.HandleFunc("DELETE /api/racks/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := parseID(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid rack id"})
+			return
+		}
+		if err := s.DeleteRack(id); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/racks/undo", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ID int64 `json:"id"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		what, err := s.UndoRack(body.ID)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"what": what})
+	})
+	mux.HandleFunc("POST /api/rack-items", func(w http.ResponseWriter, r *http.Request) {
+		var item store.Map
+		if err := decodeJSON(r, &item); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		id, err := s.AddRackItem(item)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+	})
+	mux.HandleFunc("PUT /api/rack-items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := parseID(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid item id"})
+			return
+		}
+		var item store.Map
+		if err := decodeJSON(r, &item); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		if err := s.EditRackItem(id, item); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int64{"id": id})
+	})
+	mux.HandleFunc("POST /api/rack-items/{id}/swap", func(w http.ResponseWriter, r *http.Request) {
+		id, err := parseID(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid item id"})
+			return
+		}
+		var body struct {
+			With int64 `json:"with"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		if err := s.SwapRackItems(id, body.With); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("DELETE /api/rack-items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := parseID(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid item id"})
+			return
+		}
+		if err := s.DeleteRackItem(id); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/rack-cables", func(w http.ResponseWriter, r *http.Request) {
+		var cable store.Map
+		if err := decodeJSON(r, &cable); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		id, err := s.AddRackCable(cable)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+	})
+	mux.HandleFunc("PUT /api/rack-cables/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := parseID(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid cable id"})
+			return
+		}
+		var patch store.Map
+		if err := decodeJSON(r, &patch); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		if err := s.EditRackCable(id, patch); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int64{"id": id})
+	})
+	mux.HandleFunc("DELETE /api/rack-cables/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := parseID(r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid cable id"})
+			return
+		}
+		if err := s.DeleteRackCable(id); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/rack-routes", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Cables []store.Map `json:"cables"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		ids, err := s.AddRackRoute(body.Cables)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"ids": ids})
+	})
+	mux.HandleFunc("DELETE /api/rack-routes/{link}", func(w http.ResponseWriter, r *http.Request) {
+		removed, err := s.DeleteRackRoute(r.PathValue("link"))
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int64{"removed": removed})
+	})
+
+	// Placeholder read-only endpoints expected by the shared shell
 	mux.HandleFunc("GET /api/faceplates", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"devices": []any{},
@@ -102,13 +449,6 @@ func newMux(version string, assets fs.FS) http.Handler {
 			"have":      map[string]int{"routers": 0, "dhcp": 0, "port_vlans": 0},
 		})
 	})
-	mux.HandleFunc("GET /api/devices", func(w http.ResponseWriter, _ *http.Request) {
-		list := make([]demo.Map, 0, len(data.Devices))
-		for _, d := range data.Devices {
-			list = append(list, d)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"devices": list})
-	})
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
 	})
@@ -127,12 +467,31 @@ func newMux(version string, assets fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/incidents", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"incidents": []any{}})
 	})
-	mux.HandleFunc("GET /api/settings/ui", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"start_page": "map", "nav": []string{"map", "racks"}})
+
+	// UI settings
+	getSettings := func(w http.ResponseWriter, _ *http.Request) {
+		cfg, err := s.Settings()
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, cfg)
+	}
+	mux.HandleFunc("GET /api/settings", getSettings)
+	mux.HandleFunc("GET /api/settings/ui", getSettings)
+	mux.HandleFunc("PUT /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		var patch store.Map
+		if err := decodeJSON(r, &patch); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		if err := s.SaveSettings(patch); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("PUT /api/layout", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{})
-	})
+
 	mux.HandleFunc("GET /api/stream", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -142,7 +501,7 @@ func newMux(version string, assets fs.FS) http.Handler {
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
-		_, _ = w.Write([]byte("event: hello\ndata: {\"demo\":true}\n\n"))
+		_, _ = fmt.Fprintf(w, "event: hello\ndata: {\"demo\":%t}\n\n", demoMode)
 		flusher.Flush()
 		<-r.Context().Done()
 	})
@@ -166,6 +525,11 @@ func newMux(version string, assets fs.FS) http.Handler {
 	return mux
 }
 
+func envBool(key string) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
 func readVersion() string {
 	data, err := os.ReadFile("/version")
 	if err != nil {
@@ -179,10 +543,34 @@ func readVersion() string {
 }
 
 func main() {
-	addr := os.Getenv("LISTEN_ADDR")
-	if addr == "" {
-		addr = ":8080"
+	defaultAddr := os.Getenv("LISTEN_ADDR")
+	if defaultAddr == "" {
+		defaultAddr = ":8080"
 	}
+	defaultDB := os.Getenv("DB_PATH")
+	if defaultDB == "" {
+		defaultDB = "data/racktopo.db"
+	}
+	defaultDemo := envBool("DEMO_MODE")
+
+	addr := flag.String("addr", defaultAddr, "listen address (env: LISTEN_ADDR)")
+	dbPath := flag.String("db", defaultDB, "path to SQLite database file (env: DB_PATH)")
+	demoFlag := flag.Bool("demo", defaultDemo, "run in ephemeral in-memory demo mode (env: DEMO_MODE)")
+	flag.Parse()
+
+	var (
+		s   *store.Store
+		err error
+	)
+	if *demoFlag {
+		s, err = store.OpenDemo(demo.Build())
+	} else {
+		s, err = store.Open(*dbPath)
+	}
+	if err != nil {
+		log.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = s.Close() }()
 
 	assets, err := fs.Sub(web.Dist, "dist")
 	if err != nil {
@@ -190,11 +578,15 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           newMux(readVersion(), assets),
+		Addr:              *addr,
+		Handler:           newMux(readVersion(), assets, s, *demoFlag),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	log.Printf("racktopo listening on %s (demo mode)", addr)
+	if *demoFlag {
+		log.Printf("racktopo listening on %s (demo mode, in-memory sqlite)", *addr)
+	} else {
+		log.Printf("racktopo listening on %s (sqlite: %s)", *addr, *dbPath)
+	}
 	log.Fatal(srv.ListenAndServe())
 }
