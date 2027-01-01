@@ -33,13 +33,16 @@ RUN make build-backend BIN_DIR=/out
 
 # Late version injection keeps the compiled binary layer cached across releases
 ARG VERSION=dev
-RUN printf '%s\n' "$VERSION" > /out/version
+RUN printf '%s\n' "$VERSION" > /out/version && mkdir -p /out/data
 
 # Stage 3: Minimal static runtime (nonroot, CA certs + tzdata included)
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=go-builder /out/racktopo /usr/local/bin/racktopo
 COPY --from=go-builder /out/version /version
+COPY --from=go-builder --chown=65532:65532 /out/data /data
 
+ENV DB_PATH=/data/racktopo.db
+VOLUME ["/data"]
 EXPOSE 8080
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/racktopo"]
