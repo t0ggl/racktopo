@@ -209,3 +209,127 @@ func TestSaveDeviceFaceplate(t *testing.T) {
 		t.Fatalf("faceplate after clear = %#v, want nil", ports["faceplate"])
 	}
 }
+
+func TestBMCLinkingAndPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "racktopo.db")
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	hostID, err := s.AddDevice(Map{"name": "pve-01", "kind": "server", "vendor": "Dell Inc."})
+	if err != nil {
+		t.Fatalf("AddDevice host: %v", err)
+	}
+	ctlID, err := s.AddDevice(Map{"name": "idrac-pve-01", "kind": "client", "vendor": "Dell", "mgmt_ip": "10.0.0.11"})
+	if err != nil {
+		t.Fatalf("AddDevice ctl: %v", err)
+	}
+	ctl2ID, err := s.AddDevice(Map{"name": "idrac-pve-01-new", "kind": "client", "vendor": "Dell", "mgmt_ip": "10.0.0.12"})
+	if err != nil {
+		t.Fatalf("AddDevice ctl2: %v", err)
+	}
+	rackID, err := s.AddRack("Lab", 42, 19)
+	if err != nil {
+		t.Fatalf("AddRack: %v", err)
+	}
+	itemID, err := s.AddRackItem(Map{"rack_id": rackID, "kind": "server", "label": "cold-spare", "preset": "r740", "position": 10, "height": 2, "side": "front"})
+	if err != nil {
+		t.Fatalf("AddRackItem: %v", err)
+	}
+
+	// Initially empty.
+	list, err := s.BMCs()
+	if err != nil || len(list) != 0 {
+		t.Fatalf("initial BMCs = %v, err = %v; want empty", list, err)
+	}
+
+	// Validation and missing record errors.
+	if err := s.SetBMC(hostID, hostID, 0); err == nil {
+		t.Fatalf("expected error for self-linking BMC")
+	}
+	if err := s.SetBMC(ctlID, "", 0); err == nil {
+		t.Fatalf("expected error when no host specified")
+	}
+	if err := s.SetBMC(ctlID, hostID, itemID); err == nil {
+		t.Fatalf("expected error when both hosts specified")
+	}
+	if err := s.SetBMC("missing", hostID, 0); err != ErrNotFound {
+		t.Fatalf("SetBMC(missing ctl) err = %v, want ErrNotFound", err)
+	}
+	if err := s.SetBMC(ctlID, "missing", 0); err != ErrNotFound {
+		t.Fatalf("SetBMC(missing host) err = %v, want ErrNotFound", err)
+	}
+	if err := s.SetBMC(ctlID, "", 9999); err != ErrNotFound {
+		t.Fatalf("SetBMC(missing item) err = %v, want ErrNotFound", err)
+	}
+
+	// Link controller to host device.
+	if err := s.SetBMC(ctlID, hostID, 0); err != nil {
+		t.Fatalf("SetBMC(device): %v", err)
+	}
+
+	// Replace host's controller with ctl2; ctl1 should be cleared.
+	if err := s.SetBMC(ctl2ID, hostID, 0); err != nil {
+		t.Fatalf("SetBMC(replace): %v", err)
+	}
+	list, err = s.BMCs()
+	if err != nil || len(list) != 1 || list[0]["device_id"] != ctl2ID {
+		t.Fatalf("BMCs after replace = %#v, err = %v; want single %s", list, err, ctl2ID)
+	}
+
+	// Re-link ctl1 to a rack item.
+	if err := s.SetBMC(ctlID, "", itemID); err != nil {
+		t.Fatalf("SetBMC(item): %v", err)
+	}
+	_ = s.Close()
+
+	// Reopen and verify persistence and hydrated bmc / bmc_of fields.
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	host, err := s2.Device(hostID)
+	if err != nil {
+		t.Fatalf("Device(host): %v", err)
+	}
+	bmc, ok := host["bmc"].(Map)
+	if !ok || bmc["device_id"] != ctl2ID || bmc["mgmt_ip"] != "10.0.0.12" || bmc["status"] != "up" {
+		t.Fatalf("host.bmc = %#v, want ctl2 ref", host["bmc"])
+	}
+
+	ctl, err := s2.Device(ctlID)
+	if err != nil {
+		t.Fatalf("Device(ctl): %v", err)
+	}
+	bmcOf, ok := ctl["bmc_of"].(Map)
+	if !ok || asInt64(bmcOf["item_id"]) != itemID || bmcOf["name"] != "cold-spare" || bmcOf["item_kind"] != "server" || bmcOf["item_preset"] != "r740" {
+		t.Fatalf("ctl.bmc_of = %#v, want rack item ref", ctl["bmc_of"])
+	}
+
+	// Delete ctl2 BMC link; both devices must still exist.
+	if err := s2.ClearBMC(ctl2ID); err != nil {
+		t.Fatalf("ClearBMC: %v", err)
+	}
+	if err := s2.ClearBMC(ctl2ID); err != ErrNotFound {
+		t.Fatalf("ClearBMC(again) err = %v, want ErrNotFound", err)
+	}
+	if _, err := s2.Device(hostID); err != nil {
+		t.Fatalf("host deleted after ClearBMC: %v", err)
+	}
+	if _, err := s2.Device(ctl2ID); err != nil {
+		t.Fatalf("ctl2 deleted after ClearBMC: %v", err)
+	}
+
+	// Deleting a rack item clears the BMC link pointing to it.
+	if err := s2.DeleteRackItem(itemID); err != nil {
+		t.Fatalf("DeleteRackItem: %v", err)
+	}
+	list, err = s2.BMCs()
+	if err != nil || len(list) != 0 {
+		t.Fatalf("BMCs after DeleteRackItem = %#v, err = %v; want empty", list, err)
+	}
+}

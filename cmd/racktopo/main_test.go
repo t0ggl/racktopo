@@ -418,3 +418,175 @@ func TestPortMapAndDeviceExports(t *testing.T) {
 		t.Fatalf("GET /api/devices.xml status = %d, want 404", rec.Code)
 	}
 }
+
+func TestBMCEndpointsAndHydration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "racktopo.db")
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	h := newMux("v0.1.0", testAssets(), s, false)
+
+	// Empty list returns {"bmcs": []}.
+	rec := doJSON(t, h, http.MethodGet, "/api/bmcs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/bmcs status = %d", rec.Code)
+	}
+	var listResp struct {
+		BMCs []map[string]any `json:"bmcs"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal GET /api/bmcs: %v", err)
+	}
+	if listResp.BMCs == nil || len(listResp.BMCs) != 0 {
+		t.Fatalf("initial bmcs = %#v, want empty non-nil slice", listResp.BMCs)
+	}
+
+	// Create host device, controller device, and rack item.
+	create := func(path string, body map[string]any) map[string]any {
+		t.Helper()
+		r := doJSON(t, h, http.MethodPost, path, body)
+		if r.Code != http.StatusCreated {
+			t.Fatalf("POST %s status = %d body=%s", path, r.Code, r.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal POST %s: %v", path, err)
+		}
+		return out
+	}
+
+	hostID := create("/api/devices", map[string]any{"name": "pve-01", "kind": "server", "vendor": "Dell Inc."})["id"].(string)
+	ctlID := create("/api/devices", map[string]any{"name": "idrac-01", "kind": "client", "vendor": "Dell", "mgmt_ip": "10.0.0.50"})["id"].(string)
+	rackID := int64(create("/api/racks", map[string]any{"name": "Main", "units": 42, "width": 19})["id"].(float64))
+	itemID := int64(create("/api/rack-items", map[string]any{
+		"rack_id": rackID, "kind": "server", "label": "off-srv", "preset": "dl380", "position": 10, "height": 2, "side": "front",
+	})["id"].(float64))
+
+	// Error cases: 400.
+	for _, tc := range []struct {
+		name   string
+		device string
+		body   any
+	}{
+		{"empty body", ctlID, map[string]any{}},
+		{"both fields", ctlID, map[string]any{"host_device_id": hostID, "host_item_id": itemID}},
+		{"zero item id", ctlID, map[string]any{"host_item_id": 0}},
+		{"self link", hostID, map[string]any{"host_device_id": hostID}},
+	} {
+		rec = doJSON(t, h, http.MethodPut, "/api/bmcs/"+tc.device, tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: PUT /api/bmcs status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Error cases: 404.
+	rec = doJSON(t, h, http.MethodPut, "/api/bmcs/missing", map[string]any{"host_device_id": hostID})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("PUT missing ctl status = %d, want 404", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodPut, "/api/bmcs/"+ctlID, map[string]any{"host_device_id": "missing"})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("PUT missing host status = %d, want 404", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodPut, "/api/bmcs/"+ctlID, map[string]any{"host_item_id": 9999})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("PUT missing item status = %d, want 404", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodDelete, "/api/bmcs/"+ctlID, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE unlinked ctl status = %d, want 404", rec.Code)
+	}
+
+	// Link controller to host device.
+	rec = doJSON(t, h, http.MethodPut, "/api/bmcs/"+ctlID, map[string]any{"host_device_id": hostID})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/bmcs device link status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var putResp struct {
+		DeviceID string `json:"device_id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &putResp)
+	if putResp.DeviceID != ctlID {
+		t.Fatalf("PUT response device_id = %q, want %q", putResp.DeviceID, ctlID)
+	}
+
+	// Check GET /api/bmcs.
+	rec = doJSON(t, h, http.MethodGet, "/api/bmcs", nil)
+	_ = json.Unmarshal(rec.Body.Bytes(), &listResp)
+	if len(listResp.BMCs) != 1 || listResp.BMCs[0]["device_id"] != ctlID || listResp.BMCs[0]["host_device_id"] != hostID {
+		t.Fatalf("GET /api/bmcs = %#v", listResp.BMCs)
+	}
+
+	// Check GET /api/devices/{id} and GET /api/topology include bmc and bmc_of.
+	rec = doJSON(t, h, http.MethodGet, "/api/devices/"+hostID, nil)
+	var hostDev map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &hostDev)
+	bmcRef, ok := hostDev["bmc"].(map[string]any)
+	if !ok || bmcRef["device_id"] != ctlID || bmcRef["name"] != "idrac-01" || bmcRef["mgmt_ip"] != "10.0.0.50" || bmcRef["status"] != "up" {
+		t.Fatalf("host device bmc = %#v", hostDev["bmc"])
+	}
+
+	rec = doJSON(t, h, http.MethodGet, "/api/devices/"+ctlID, nil)
+	var ctlDev map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &ctlDev)
+	bmcOf, ok := ctlDev["bmc_of"].(map[string]any)
+	if !ok || bmcOf["device_id"] != hostID || bmcOf["name"] != "pve-01" || bmcOf["vendor"] != "Dell Inc." {
+		t.Fatalf("ctl device bmc_of = %#v", ctlDev["bmc_of"])
+	}
+
+	rec = doJSON(t, h, http.MethodGet, "/api/topology", nil)
+	var topo struct {
+		Nodes []map[string]any `json:"nodes"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &topo)
+	var foundHost, foundCtl bool
+	for _, n := range topo.Nodes {
+		if n["id"] == hostID && n["bmc"] != nil {
+			foundHost = true
+		}
+		if n["id"] == ctlID && n["bmc_of"] != nil {
+			foundCtl = true
+		}
+	}
+	if !foundHost || !foundCtl {
+		t.Fatalf("topology missing hydrated fields: foundHost=%v foundCtl=%v", foundHost, foundCtl)
+	}
+
+	// Re-link controller to rack item.
+	rec = doJSON(t, h, http.MethodPut, "/api/bmcs/"+ctlID, map[string]any{"host_item_id": itemID})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/bmcs item link status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/devices/"+hostID, nil)
+	hostDev = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &hostDev)
+	if hostDev["bmc"] != nil {
+		t.Fatalf("old host still has bmc after re-link: %#v", hostDev["bmc"])
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/devices/"+ctlID, nil)
+	ctlDev = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &ctlDev)
+	bmcOf, ok = ctlDev["bmc_of"].(map[string]any)
+	if !ok || int64(bmcOf["item_id"].(float64)) != itemID || bmcOf["name"] != "off-srv" || bmcOf["item_kind"] != "server" {
+		t.Fatalf("ctl device bmc_of after re-link = %#v", ctlDev["bmc_of"])
+	}
+
+	// Clear link via DELETE without deleting either device.
+	rec = doJSON(t, h, http.MethodDelete, "/api/bmcs/"+ctlID, nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/bmcs status = %d, want 204", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/bmcs", nil)
+	_ = json.Unmarshal(rec.Body.Bytes(), &listResp)
+	if len(listResp.BMCs) != 0 {
+		t.Fatalf("bmcs after DELETE = %#v, want empty", listResp.BMCs)
+	}
+	if r := doJSON(t, h, http.MethodGet, "/api/devices/"+hostID, nil); r.Code != http.StatusOK {
+		t.Fatalf("host missing after DELETE /api/bmcs: status=%d", r.Code)
+	}
+	if r := doJSON(t, h, http.MethodGet, "/api/devices/"+ctlID, nil); r.Code != http.StatusOK {
+		t.Fatalf("ctl missing after DELETE /api/bmcs: status=%d", r.Code)
+	}
+}
