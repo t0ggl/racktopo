@@ -58,6 +58,10 @@ func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Ha
 }
 
 func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bool, catalog *gear.CatalogClient) http.Handler {
+	return newMuxWithHub(version, assets, s, demoMode, catalog, newStreamHub())
+}
+
+func newMuxWithHub(version string, assets fs.FS, s *store.Store, demoMode bool, catalog *gear.CatalogClient, hub *streamHub) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -107,6 +111,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("layout", "update")
 		writeJSON(w, http.StatusOK, map[string]any{"saved": saved, "skipped": skipped})
 	})
 	mux.HandleFunc("PUT /api/wifi-groups/{ap}", func(w http.ResponseWriter, r *http.Request) {
@@ -119,6 +124,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("wifi_groups", "update")
 		writeJSON(w, http.StatusOK, map[string]any{"saved": true})
 	})
 	mux.HandleFunc("DELETE /api/wifi-groups/{ap}", func(w http.ResponseWriter, r *http.Request) {
@@ -127,6 +133,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("wifi_groups", "delete")
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 	})
 	mux.HandleFunc("PUT /api/wifi-groups/{ap}/out", func(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +149,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("wifi_groups", "update")
 		writeJSON(w, http.StatusOK, map[string]any{"saved": true})
 	})
 
@@ -174,6 +182,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("devices", "create")
 		writeJSON(w, http.StatusCreated, map[string]string{"id": id})
 	})
 	mux.HandleFunc("GET /api/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -217,6 +226,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 				writeStoreErr(w, err)
 				return
 			}
+			hub.notify("devices", "update")
 		}
 
 		resp := map[string]any{"id": id}
@@ -226,6 +236,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 				writeStoreErr(w, err)
 				return
 			}
+			hub.notify("faceplates", "update")
 			resp["faceplate"] = saved
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -235,6 +246,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("devices", "delete")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /api/devices/{id}/ports", func(w http.ResponseWriter, r *http.Request) {
@@ -259,6 +271,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("links", "create")
 		writeJSON(w, http.StatusCreated, map[string]string{"id": id})
 	})
 	mux.HandleFunc("DELETE /api/links/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -266,6 +279,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("links", "delete")
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -293,6 +307,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("racks", "create")
 		writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
 	})
 	mux.HandleFunc("PUT /api/racks/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -314,6 +329,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("racks", "update")
 		writeJSON(w, http.StatusOK, map[string]int64{"id": id})
 	})
 	mux.HandleFunc("DELETE /api/racks/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -326,6 +342,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("racks", "delete")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /api/racks/undo", func(w http.ResponseWriter, r *http.Request) {
@@ -341,6 +358,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("racks", "undo")
 		writeJSON(w, http.StatusOK, map[string]string{"what": what})
 	})
 	mux.HandleFunc("POST /api/rack-items", func(w http.ResponseWriter, r *http.Request) {
@@ -354,6 +372,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("rack_items", "create")
 		writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
 	})
 	mux.HandleFunc("PUT /api/rack-items/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -371,6 +390,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("rack_items", "update")
 		writeJSON(w, http.StatusOK, map[string]int64{"id": id})
 	})
 	mux.HandleFunc("POST /api/rack-items/{id}/swap", func(w http.ResponseWriter, r *http.Request) {
@@ -390,6 +410,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("rack_items", "swap")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("DELETE /api/rack-items/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -402,6 +423,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("rack_items", "delete")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /api/rack-cables", func(w http.ResponseWriter, r *http.Request) {
@@ -415,6 +437,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("rack_cables", "create")
 		writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
 	})
 	mux.HandleFunc("PUT /api/rack-cables/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -432,6 +455,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("rack_cables", "update")
 		writeJSON(w, http.StatusOK, map[string]int64{"id": id})
 	})
 	mux.HandleFunc("DELETE /api/rack-cables/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -444,6 +468,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("rack_cables", "delete")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /api/rack-routes", func(w http.ResponseWriter, r *http.Request) {
@@ -459,6 +484,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("rack_routes", "create")
 		writeJSON(w, http.StatusCreated, map[string]any{"ids": ids})
 	})
 	mux.HandleFunc("DELETE /api/rack-routes/{link}", func(w http.ResponseWriter, r *http.Request) {
@@ -467,6 +493,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("rack_routes", "delete")
 		writeJSON(w, http.StatusOK, map[string]int64{"removed": removed})
 	})
 
@@ -507,6 +534,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("bmcs", "update")
 		writeJSON(w, http.StatusOK, map[string]string{"device_id": device})
 	})
 	mux.HandleFunc("DELETE /api/bmcs/{device}", func(w http.ResponseWriter, r *http.Request) {
@@ -514,6 +542,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("bmcs", "delete")
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -537,6 +566,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("assets", "update")
 		writeJSON(w, http.StatusOK, item)
 	})
 	mux.HandleFunc("PUT /api/assets/{device}", func(w http.ResponseWriter, r *http.Request) {
@@ -559,6 +589,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("assets", "update")
 		writeJSON(w, http.StatusOK, item)
 	})
 	mux.HandleFunc("DELETE /api/assets/{device}", func(w http.ResponseWriter, r *http.Request) {
@@ -566,6 +597,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("assets", "delete")
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -633,6 +665,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("gear", "update")
 		writeJSON(w, http.StatusOK, g)
 	})
 	mux.HandleFunc("DELETE /api/gear/my/{slug}", func(w http.ResponseWriter, r *http.Request) {
@@ -640,6 +673,7 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("gear", "delete")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /api/catalog/search", func(w http.ResponseWriter, r *http.Request) {
@@ -734,21 +768,41 @@ func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bo
 			writeStoreErr(w, err)
 			return
 		}
+		hub.notify("settings", "update")
 		w.WriteHeader(http.StatusNoContent)
 	})
 
 	mux.HandleFunc("GET /api/stream", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		ch, unsub := hub.subscribe()
+		defer unsub()
+
 		_, _ = fmt.Fprintf(w, "event: hello\ndata: {\"demo\":%t}\n\n", demoMode)
 		flusher.Flush()
-		<-r.Context().Done()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", msg.Event, msg.Data); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
+		}
 	})
 
 	fileServer := http.FileServerFS(assets)
