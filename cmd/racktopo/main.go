@@ -94,9 +94,12 @@ func newMux(version string, assets fs.FS) http.Handler {
 	})
 	mux.HandleFunc("GET /api/ipam", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"subnets": []any{},
-			"vlans":   []any{},
-			"have":    map[string]int{"routers": 0, "dhcp": 0, "port_vlans": 0},
+			"subnets":   []any{},
+			"outside":   []any{},
+			"conflicts": []any{},
+			"vlans":     []any{},
+			"switches":  []any{},
+			"have":      map[string]int{"routers": 0, "dhcp": 0, "port_vlans": 0},
 		})
 	})
 	mux.HandleFunc("GET /api/devices", func(w http.ResponseWriter, _ *http.Request) {

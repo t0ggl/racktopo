@@ -36,7 +36,7 @@ func TestHealthzAndVersion(t *testing.T) {
 func TestAPIEndpoints(t *testing.T) {
 	h := testHandler()
 
-	for _, ep := range []string{"/api/session", "/api/topology", "/api/racks", "/api/devices/sw-core", "/api/devices/sw-core/ports", "/api/faceplates", "/api/gear"} {
+	for _, ep := range []string{"/api/session", "/api/topology", "/api/racks", "/api/devices/sw-core", "/api/devices/sw-core/ports", "/api/faceplates", "/api/gear", "/api/ipam"} {
 		req := httptest.NewRequest(http.MethodGet, ep, nil)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -46,6 +46,14 @@ func TestAPIEndpoints(t *testing.T) {
 		var v any
 		if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
 			t.Fatalf("GET %s invalid JSON: %v", ep, err)
+		}
+		if ep == "/api/ipam" {
+			obj := v.(map[string]any)
+			for _, field := range []string{"subnets", "outside", "conflicts", "vlans", "switches"} {
+				if _, ok := obj[field].([]any); !ok {
+					t.Fatalf("GET /api/ipam missing array field %q", field)
+				}
+			}
 		}
 	}
 
