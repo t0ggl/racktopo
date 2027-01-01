@@ -585,6 +585,77 @@ func (s *Store) EditDevice(id string, manual Map) error {
 	return tx.Commit()
 }
 
+// SaveDeviceFaceplate persists (or clears when nil) a faceplate override for a device
+// in the ports table and returns the resulting Faceplate DTO (or nil when cleared).
+func (s *Store) SaveDeviceFaceplate(id string, input Map) (Map, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := getMapTx(tx, `SELECT data FROM devices WHERE id = ?`, id); err != nil {
+		return nil, err
+	}
+
+	portDTO, err := getMapTx(tx, `SELECT data FROM ports WHERE device_id = ?`, id)
+	if errors.Is(err, ErrNotFound) {
+		portDTO = Map{"device_id": id, "layout": nil, "ports": []Map{}, "interfaces": []Map{}}
+	} else if err != nil {
+		return nil, err
+	}
+
+	var saved Map
+	if input != nil {
+		override := Map{
+			"device_id":  id,
+			"updated_at": time.Now().UTC().Format(time.RFC3339),
+		}
+		if model, ok := input["model"].(string); ok && model != "" {
+			override["model"] = model
+		}
+		if parts, ok := input["parts"].(map[string]any); ok && len(parts) > 0 {
+			override["parts"] = parts
+		}
+		var layoutVal any
+		heightU := 1
+		if layout, ok := input["layout"].(map[string]any); ok && layout != nil {
+			override["layout"] = layout
+			layoutVal = layout
+			if h := asInt64(layout["height_u"]); h > 0 {
+				heightU = int(h)
+			}
+		}
+		saved = Map{
+			"source":      "override",
+			"approximate": false,
+			"match":       nil,
+			"height_u":    heightU,
+			"groups":      []Map{},
+			"extra":       []string{},
+			"layout":      layoutVal,
+			"override":    override,
+		}
+		if model, ok := override["model"].(string); ok && model != "" {
+			saved["gear"] = model
+		}
+		portDTO["faceplate"] = saved
+	} else {
+		portDTO["faceplate"] = nil
+	}
+
+	if err := upsertJSON(tx, `INSERT OR REPLACE INTO ports (device_id, data) VALUES (?, ?)`, id, portDTO); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return saved, nil
+}
+
 // DeleteDevice removes a device, its ports entry, and any links referencing it.
 func (s *Store) DeleteDevice(id string) error {
 	s.mu.Lock()
