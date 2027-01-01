@@ -452,8 +452,26 @@ func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Ha
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
 	})
+	mux.HandleFunc("GET /api/sources", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sources":    []any{},
+			"kinds":      []any{},
+			"categories": []any{},
+		})
+	})
+	mux.HandleFunc("GET /api/bmcs", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"bmcs": []any{}})
+	})
 	mux.HandleFunc("GET /api/alerts", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"alerts": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"open":            0,
+			"incidents":       []any{},
+			"targets":         []any{},
+			"tests":           []any{},
+			"rules":           []any{},
+			"group_wait_s":    0,
+			"recovery_wait_s": 0,
+		})
 	})
 	mux.HandleFunc("GET /api/suggestions", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"suggestions": []any{}})

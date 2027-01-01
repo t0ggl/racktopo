@@ -13,6 +13,7 @@ function saved(): Theme {
 }
 
 function apply(t: Theme) {
+  if (typeof document === "undefined") return;
   const el = document.documentElement;
   if (t === "auto") delete el.dataset.theme;
   else el.dataset.theme = t;

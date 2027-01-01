@@ -15,13 +15,27 @@ RackTopo focuses strictly on the **network topology** and **rack view** experien
 
 ## Quick Start
 
-Run the container in demo mode:
+Run the container with persistent SQLite storage (recommended):
 
 ```sh
-docker run --rm -p 8080:8080 ghcr.io/t0ggl/racktopo:latest
+docker run --rm -p 8080:8080 -v racktopo-data:/data ghcr.io/t0ggl/racktopo:latest
+```
+
+Or run in ephemeral in-memory demo mode:
+
+```sh
+docker run --rm -p 8080:8080 -e DEMO_MODE=true ghcr.io/t0ggl/racktopo:latest
 ```
 
 Then open `http://localhost:8080`.
+
+### Configuration
+
+| Env var | Flag | Default | Description |
+|---|---|---|---|
+| `LISTEN_ADDR` | `-addr` | `:8080` | HTTP listen address |
+| `DB_PATH` | `-db` | `data/racktopo.db` (`/data/racktopo.db` in container) | Path to SQLite database file |
+| `DEMO_MODE` | `-demo` | `false` | Seed an ephemeral in-memory SQLite store with demo data |
 
 ## Development
 

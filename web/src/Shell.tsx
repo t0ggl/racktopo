@@ -8,7 +8,7 @@ import { Icon, Logo } from "./Icons";
 import { href, type Route } from "./route";
 import { progressOf, useSetupState } from "./setup";
 import { useAbout, versionLabel } from "./AboutPage";
-import type { NavPage } from "./pages";
+import { pageInfo, type NavPage } from "./pages";
 import { SideTabs } from "./SideTabs";
 import { StartPageButton } from "./StartPageButton";
 import { TopBanner } from "./UpdateNotice";
@@ -68,9 +68,10 @@ export function Shell({ route, page, session, onLoggedOut, children }: {
   const [slim, setSlim] = useState(() => load("racktopo.nav") === "slim");
   const [open, setOpen] = useState(false); // the drawer, on narrow screens
   const [arranging, setArranging] = useState(false); // the tabs show their grips and arrows
-  const setup = useSetupState(undefined, !!session.demo);
-  const progress = setup.state && !setup.state.demo ? progressOf(setup.state) : null;
-  const unfinished = !showing && progress !== null && progress.done < progress.total;
+  const hasSetupPage = Boolean(pageInfo("start"));
+  const setup = useSetupState(undefined, !!session.demo || !hasSetupPage);
+  const progress = hasSetupPage && setup.state && !setup.state.demo ? progressOf(setup.state) : null;
+  const unfinished = hasSetupPage && !showing && progress !== null && progress.done < progress.total;
   const reloadSetup = setup.reload;
 
   useEffect(() => (setOpen(false), setArranging(false)), [route]);

@@ -28,7 +28,9 @@ export function SideTabs({ current, slim, arranging, setup }: {
   const dragged = useRef(false);
 
   const listed = (p: PageInfo) => p.page !== fixedPage && !(setup && p.page === "start");
-  const tabs = ui.pinned.map((p) => pageInfo(p)!).filter(listed);
+  const startPage = pageInfo("start");
+  const showSetup = Boolean(setup && startPage);
+  const tabs = ui.pinned.map((p) => pageInfo(p)).filter((p): p is PageInfo => !!p && listed(p));
   // The page being looked at shows too when it isn't pinned, so the sidebar always says where you are.
   const open = pageInfo(current);
   const extra = open && listed(open) && !ui.pinned.includes(open.page) ? open : undefined;
@@ -180,11 +182,11 @@ export function SideTabs({ current, slim, arranging, setup }: {
           )}
         </div>
       )}
-      {setup && row(pageInfo("start")!, "setup")}
+      {showSetup && startPage && row(startPage, "setup")}
       {/* One flat list: a row that moved under another heading is still the same row. */}
       {layoutTabs(tabs, extra).flatMap(({ page, heading }, i) => {
         const here = row(page, page === extra ? "extra" : "tab");
-        if (!heading && !(i === 0 && setup)) return [here];
+        if (!heading && !(i === 0 && showSetup)) return [here];
         return [
           <div className="side-break" key={`break-${heading ?? "setup"}`}>
             {heading && <div className="side-title side-label">{heading}</div>}
