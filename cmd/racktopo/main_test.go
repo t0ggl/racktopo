@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/t0ggl/racktopo/internal/demo"
 	"github.com/t0ggl/racktopo/internal/store"
@@ -63,7 +64,7 @@ func TestDemoAPIEndpoints(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	h := newMux("v0.1.0", testAssets(), s, true)
 
-	for _, ep := range []string{"/api/session", "/api/topology", "/api/racks", "/api/devices/sw-core", "/api/devices/sw-core/ports", "/api/faceplates", "/api/gear", "/api/settings", "/api/ipam", "/api/sources", "/api/bmcs", "/api/alerts"} {
+	for _, ep := range []string{"/api/session", "/api/topology", "/api/racks", "/api/devices/sw-core", "/api/devices/sw-core/ports", "/api/faceplates", "/api/gear", "/api/settings", "/api/ipam", "/api/sources", "/api/bmcs", "/api/assets", "/api/alerts"} {
 		rec := doJSON(t, h, http.MethodGet, ep, nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200", ep, rec.Code)
@@ -100,6 +101,12 @@ func TestDemoAPIEndpoints(t *testing.T) {
 			obj := v.(map[string]any)
 			if _, ok := obj["bmcs"].([]any); !ok {
 				t.Fatalf("GET /api/bmcs missing array field %q", "bmcs")
+			}
+		}
+		if ep == "/api/assets" {
+			obj := v.(map[string]any)
+			if _, ok := obj["items"].([]any); !ok {
+				t.Fatalf("GET /api/assets missing array field %q", "items")
 			}
 		}
 	}
@@ -588,5 +595,124 @@ func TestBMCEndpointsAndHydration(t *testing.T) {
 	}
 	if r := doJSON(t, h, http.MethodGet, "/api/devices/"+ctlID, nil); r.Code != http.StatusOK {
 		t.Fatalf("ctl missing after DELETE /api/bmcs: status=%d", r.Code)
+	}
+}
+
+func TestAssetsEndpoints(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "racktopo.db")
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	h := newMux("v0.1.0", testAssets(), s, false)
+
+	// Empty report returns {"items": [], ...}.
+	rec := doJSON(t, h, http.MethodGet, "/api/assets", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/assets status = %d", rec.Code)
+	}
+	var report struct {
+		Items              []map[string]any `json:"items"`
+		WarrantyWindowDays int              `json:"warranty_window_days"`
+		Currency           string           `json:"currency"`
+		Today              string           `json:"today"`
+		Counts             map[string]any   `json:"counts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal GET /api/assets: %v", err)
+	}
+	if report.Items == nil || len(report.Items) != 0 {
+		t.Fatalf("initial items = %#v, want empty non-nil slice", report.Items)
+	}
+	if report.WarrantyWindowDays != 90 || report.Currency != "USD" || report.Today == "" {
+		t.Fatalf("unexpected report metadata: %+v", report)
+	}
+
+	// Create two devices.
+	createDev := func(name string) string {
+		t.Helper()
+		r := doJSON(t, h, http.MethodPost, "/api/devices", map[string]any{"name": name, "kind": "switch"})
+		if r.Code != http.StatusCreated {
+			t.Fatalf("POST /api/devices status = %d body=%s", r.Code, r.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(r.Body.Bytes(), &out)
+		return out["id"].(string)
+	}
+	devA := createDev("sw-a")
+	devB := createDev("sw-b")
+
+	// Error cases.
+	rec = doJSON(t, h, http.MethodPut, "/api/assets", map[string]any{})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT /api/assets missing device_id status = %d, want 400", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodPut, "/api/assets/"+devA, map[string]any{"device_id": devB})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT /api/assets/{device} mismatched body status = %d, want 400", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodPut, "/api/assets/missing", map[string]any{"warranty_until": "2028-01-01"})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("PUT /api/assets/missing status = %d, want 404", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodPut, "/api/assets/"+devA, map[string]any{"warranty_until": "not-a-date"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT invalid date status = %d, want 400", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodDelete, "/api/assets/"+devA, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE missing asset status = %d, want 404", rec.Code)
+	}
+
+	today := time.Now().UTC()
+	future := today.AddDate(0, 0, 200).Format("2006-01-02")
+	past := today.AddDate(0, 0, -5).Format("2006-01-02")
+
+	// Upsert via PUT /api/assets.
+	rec = doJSON(t, h, http.MethodPut, "/api/assets", map[string]any{
+		"device_id":      devA,
+		"vendor":         "MikroTik",
+		"warranty_until": future,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/assets status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var saved map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &saved)
+	if saved["device_id"] != devA || saved["warranty"] != "ok" {
+		t.Fatalf("unexpected PUT /api/assets response: %#v", saved)
+	}
+
+	// Upsert via PUT /api/assets/{device}.
+	rec = doJSON(t, h, http.MethodPut, "/api/assets/"+devB, map[string]any{
+		"warranty_until": past,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/assets/{device} status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	saved = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &saved)
+	if saved["device_id"] != devB || saved["warranty"] != "ended" {
+		t.Fatalf("unexpected PUT /api/assets/{device} response: %#v", saved)
+	}
+
+	// Verify GET /api/assets returns both with expected warranty states and counts.
+	rec = doJSON(t, h, http.MethodGet, "/api/assets", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/assets status = %d", rec.Code)
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &report)
+	if len(report.Items) != 2 {
+		t.Fatalf("GET /api/assets items = %d, want 2", len(report.Items))
+	}
+	if report.Counts["warranty_active"] != float64(1) || report.Counts["warranty_ended"] != float64(1) {
+		t.Fatalf("unexpected counts = %#v", report.Counts)
+	}
+
+	// Delete one asset.
+	rec = doJSON(t, h, http.MethodDelete, "/api/assets/"+devB, nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/assets/{device} status = %d, want 204", rec.Code)
 	}
 }

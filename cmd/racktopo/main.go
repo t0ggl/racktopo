@@ -508,6 +508,58 @@ func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Ha
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	// Assets & warranties
+	mux.HandleFunc("GET /api/assets", func(w http.ResponseWriter, _ *http.Request) {
+		report, err := s.Assets()
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, report)
+	})
+	mux.HandleFunc("PUT /api/assets", func(w http.ResponseWriter, r *http.Request) {
+		var input store.Map
+		if err := decodeJSON(r, &input); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		item, err := s.UpsertAsset(input)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, item)
+	})
+	mux.HandleFunc("PUT /api/assets/{device}", func(w http.ResponseWriter, r *http.Request) {
+		var input store.Map
+		if err := decodeJSON(r, &input); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		if input == nil {
+			input = store.Map{}
+		}
+		device := r.PathValue("device")
+		if bodyDev, ok := input["device_id"].(string); ok && bodyDev != "" && bodyDev != device {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "device_id in body must match path"})
+			return
+		}
+		input["device_id"] = device
+		item, err := s.UpsertAsset(input)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, item)
+	})
+	mux.HandleFunc("DELETE /api/assets/{device}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.DeleteAsset(r.PathValue("device")); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	// Placeholder read-only endpoints expected by the shared shell
 	mux.HandleFunc("GET /api/faceplates", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
