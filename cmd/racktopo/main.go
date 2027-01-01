@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/t0ggl/racktopo/internal/demo"
+	"github.com/t0ggl/racktopo/internal/gear"
 	"github.com/t0ggl/racktopo/internal/store"
 	"github.com/t0ggl/racktopo/web"
 )
@@ -49,6 +50,14 @@ func parseID(r *http.Request) (int64, error) {
 }
 
 func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Handler {
+	catalog := &gear.CatalogClient{
+		BaseURL: os.Getenv("NETBOX_URL"),
+		Token:   os.Getenv("NETBOX_TOKEN"),
+	}
+	return newMuxWithCatalog(version, assets, s, demoMode, catalog)
+}
+
+func newMuxWithCatalog(version string, assets fs.FS, s *store.Store, demoMode bool, catalog *gear.CatalogClient) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -567,8 +576,89 @@ func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Ha
 			"catalog": map[string]any{"commit": "", "commit_date": "", "types": 0},
 		})
 	})
+	// Gear catalog & custom gear
 	mux.HandleFunc("GET /api/gear", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"gear": []any{}, "own": []any{}})
+		items, err := s.ListCustomGear()
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"gear": items, "parts": []gear.GearPart{}})
+	})
+	mux.HandleFunc("GET /api/gear/copy", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing id parameter"})
+			return
+		}
+		if strings.HasPrefix(id, "nb/") {
+			slug := strings.TrimPrefix(id, "nb/")
+			gc, err := catalog.Lookup(r.Context(), slug)
+			if err != nil {
+				writeGearErr(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, gc)
+			return
+		}
+		slug := strings.TrimPrefix(id, "my/")
+		gc, err := s.GetCustomGear(slug)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, gc)
+	})
+	mux.HandleFunc("POST /api/gear/preview", func(w http.ResponseWriter, r *http.Request) {
+		var own gear.OwnGear
+		if err := decodeJSON(r, &own); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		g, err := gear.Build("preview", own, false)
+		if err != nil {
+			writeGearErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, g)
+	})
+	mux.HandleFunc("PUT /api/gear/my/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		var own gear.OwnGear
+		if err := decodeJSON(r, &own); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		g, err := s.SaveCustomGear(r.PathValue("slug"), own)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, g)
+	})
+	mux.HandleFunc("DELETE /api/gear/my/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.DeleteCustomGear(r.PathValue("slug")); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /api/catalog/search", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		vendor := r.URL.Query().Get("vendor")
+		types, err := catalog.Search(r.Context(), q, vendor)
+		if err != nil {
+			writeGearErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"types": types})
+	})
+	mux.HandleFunc("GET /api/gear/nb/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		gc, err := catalog.Lookup(r.Context(), r.PathValue("slug"))
+		if err != nil {
+			writeGearErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, gc.Gear)
 	})
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"events": []any{}})
@@ -678,6 +768,18 @@ func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Ha
 	})
 
 	return mux
+}
+
+func writeGearErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, gear.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if errors.Is(err, gear.ErrInvalid) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 }
 
 func envBool(key string) bool {

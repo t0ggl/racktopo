@@ -17,6 +17,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/t0ggl/racktopo/internal/demo"
+	"github.com/t0ggl/racktopo/internal/gear"
 )
 
 // Map is a shorthand for JSON objects persisted and returned by the API.
@@ -131,6 +132,12 @@ CREATE TABLE IF NOT EXISTS assets (
 	eol TEXT NOT NULL DEFAULT '',
 	data TEXT NOT NULL DEFAULT '{}',
 	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custom_gear (
+	slug TEXT PRIMARY KEY,
+	data TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
 `
@@ -1938,6 +1945,114 @@ func (s *Store) SaveSettings(patch Map) error {
 	}
 	_, err = s.db.Exec(`INSERT OR REPLACE INTO settings (key, value) VALUES ('ui', ?)`, string(b))
 	return err
+}
+
+// --- Custom Gear ---
+
+// ListCustomGear returns all user-defined gear models persisted in SQLite.
+func (s *Store) ListCustomGear() ([]gear.Gear, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`SELECT slug, data FROM custom_gear ORDER BY slug`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []gear.Gear{}
+	for rows.Next() {
+		var slug, raw string
+		if err := rows.Scan(&slug, &raw); err != nil {
+			return nil, err
+		}
+		var own gear.OwnGear
+		if err := json.Unmarshal([]byte(raw), &own); err != nil {
+			return nil, err
+		}
+		g, err := gear.Build("my/"+slug, own, true)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetCustomGear returns a custom gear model with both Gear and OwnGear fields for copying/editing.
+func (s *Store) GetCustomGear(slug string) (gear.GearCopy, error) {
+	if err := gear.ValidateSlug(slug); err != nil {
+		return gear.GearCopy{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var raw string
+	err := s.db.QueryRow(`SELECT data FROM custom_gear WHERE slug = ?`, slug).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return gear.GearCopy{}, ErrNotFound
+	}
+	if err != nil {
+		return gear.GearCopy{}, err
+	}
+	var own gear.OwnGear
+	if err := json.Unmarshal([]byte(raw), &own); err != nil {
+		return gear.GearCopy{}, err
+	}
+	gc, err := gear.BuildCopy("my/"+slug, own, true)
+	if err != nil {
+		return gear.GearCopy{}, err
+	}
+	return gc, nil
+}
+
+// SaveCustomGear validates and persists a custom gear model under slug.
+func (s *Store) SaveCustomGear(slug string, own gear.OwnGear) (gear.Gear, error) {
+	if err := gear.ValidateSlug(slug); err != nil {
+		return gear.Gear{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	norm := gear.NormalizeOwn(own)
+	g, err := gear.Build("my/"+slug, norm, true)
+	if err != nil {
+		return gear.Gear{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return gear.Gear{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := s.db.Exec(
+		`INSERT OR REPLACE INTO custom_gear (slug, data, updated_at) VALUES (?, ?, ?)`,
+		slug, string(b), now,
+	); err != nil {
+		return gear.Gear{}, err
+	}
+	return g, nil
+}
+
+// DeleteCustomGear removes a custom gear model by slug.
+func (s *Store) DeleteCustomGear(slug string) error {
+	if err := gear.ValidateSlug(slug); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.Exec(`DELETE FROM custom_gear WHERE slug = ?`, slug)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // --- helpers ---
