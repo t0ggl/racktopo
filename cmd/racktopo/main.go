@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -140,6 +141,15 @@ func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Ha
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"devices": list})
 	})
+	mux.HandleFunc("GET /api/devices.csv", func(w http.ResponseWriter, _ *http.Request) {
+		handleDevicesExport(w, s, "csv")
+	})
+	mux.HandleFunc("GET /api/devices.md", func(w http.ResponseWriter, _ *http.Request) {
+		handleDevicesExport(w, s, "md")
+	})
+	mux.HandleFunc("GET /api/portmap", func(w http.ResponseWriter, r *http.Request) {
+		handlePortMapExport(w, r, s)
+	})
 	mux.HandleFunc("POST /api/devices", func(w http.ResponseWriter, r *http.Request) {
 		var input store.Map
 		if err := decodeJSON(r, &input); err != nil {
@@ -163,22 +173,49 @@ func newMux(version string, assets fs.FS, s *store.Store, demoMode bool) http.Ha
 	})
 	mux.HandleFunc("PUT /api/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Manual store.Map `json:"manual"`
+			Manual    store.Map       `json:"manual"`
+			Faceplate json.RawMessage `json:"faceplate"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 			return
 		}
 		id := r.PathValue("id")
-		if body.Manual == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing manual fields"})
+		hasFaceplate := len(body.Faceplate) > 0
+		if body.Manual == nil && !hasFaceplate {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing manual or faceplate fields"})
 			return
 		}
-		if err := s.EditDevice(id, body.Manual); err != nil {
-			writeStoreErr(w, err)
-			return
+
+		// Parse faceplate payload before mutating state so malformed JSON fails cleanly.
+		var fpInput store.Map
+		if hasFaceplate {
+			trimmed := bytes.TrimSpace(body.Faceplate)
+			if !bytes.Equal(trimmed, []byte("null")) {
+				if err := json.Unmarshal(trimmed, &fpInput); err != nil || fpInput == nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid faceplate payload"})
+					return
+				}
+			}
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"id": id})
+
+		if body.Manual != nil {
+			if err := s.EditDevice(id, body.Manual); err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+		}
+
+		resp := map[string]any{"id": id}
+		if hasFaceplate {
+			saved, err := s.SaveDeviceFaceplate(id, fpInput)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			resp["faceplate"] = saved
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 	mux.HandleFunc("DELETE /api/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.DeleteDevice(r.PathValue("id")); err != nil {

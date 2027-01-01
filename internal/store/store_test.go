@@ -147,3 +147,65 @@ func TestDemoUndoAndSwap(t *testing.T) {
 		t.Fatalf("after swap positions = (103:%d, 105:%d), want (20, 22)", pos103, pos105)
 	}
 }
+
+func TestSaveDeviceFaceplate(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "racktopo.db")
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	devID, err := s.AddDevice(Map{"name": "sw-1", "kind": "switch", "ports": 24})
+	if err != nil {
+		t.Fatalf("AddDevice: %v", err)
+	}
+
+	if _, err := s.SaveDeviceFaceplate("missing", Map{"model": "crs326"}); err != ErrNotFound {
+		t.Fatalf("SaveDeviceFaceplate(missing) err = %v, want ErrNotFound", err)
+	}
+
+	saved, err := s.SaveDeviceFaceplate(devID, Map{
+		"model":  "mikrotik/crs326",
+		"parts":  Map{"psu": "dual"},
+		"layout": Map{"model": "CRS326", "height_u": 2, "groups": []any{}},
+	})
+	if err != nil {
+		t.Fatalf("SaveDeviceFaceplate: %v", err)
+	}
+	if saved["source"] != "override" || saved["gear"] != "mikrotik/crs326" || asInt64(saved["height_u"]) != 2 {
+		t.Fatalf("unexpected saved faceplate: %#v", saved)
+	}
+	_ = s.Close()
+
+	// Reopen and verify persistence.
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	ports, err := s2.DevicePorts(devID)
+	if err != nil {
+		t.Fatalf("DevicePorts: %v", err)
+	}
+	fp, ok := ports["faceplate"].(map[string]any)
+	if !ok || fp["gear"] != "mikrotik/crs326" {
+		t.Fatalf("persisted faceplate = %#v, want gear mikrotik/crs326", ports["faceplate"])
+	}
+
+	// Clear override.
+	cleared, err := s2.SaveDeviceFaceplate(devID, nil)
+	if err != nil {
+		t.Fatalf("SaveDeviceFaceplate(nil): %v", err)
+	}
+	if cleared != nil {
+		t.Fatalf("cleared = %#v, want nil", cleared)
+	}
+	ports, err = s2.DevicePorts(devID)
+	if err != nil {
+		t.Fatalf("DevicePorts after clear: %v", err)
+	}
+	if ports["faceplate"] != nil {
+		t.Fatalf("faceplate after clear = %#v, want nil", ports["faceplate"])
+	}
+}

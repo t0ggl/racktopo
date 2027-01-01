@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -212,5 +214,207 @@ func TestSQLiteCRUDAndRestartPersistence(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &cfg)
 	if cfg["default_page"] != "racks" {
 		t.Fatalf("persisted settings default_page = %v, want racks", cfg["default_page"])
+	}
+}
+
+func TestDeviceFaceplateUpdate(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "racktopo.db")
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	h := newMux("v0.1.0", testAssets(), s, false)
+
+	rec := doJSON(t, h, http.MethodPost, "/api/devices", map[string]any{
+		"name": "sw-1", "kind": "switch", "ports": 24,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/devices status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	// Missing both manual and faceplate -> 400.
+	rec = doJSON(t, h, http.MethodPut, "/api/devices/"+created.ID, map[string]any{})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT empty body status = %d, want 400", rec.Code)
+	}
+
+	// Malformed faceplate -> 400.
+	rec = doJSON(t, h, http.MethodPut, "/api/devices/"+created.ID, map[string]any{"faceplate": "not-an-object"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT invalid faceplate status = %d, want 400", rec.Code)
+	}
+
+	// Missing device -> 404.
+	rec = doJSON(t, h, http.MethodPut, "/api/devices/missing", map[string]any{"faceplate": map[string]any{"model": "crs326"}})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("PUT missing device faceplate status = %d, want 404", rec.Code)
+	}
+
+	// Faceplate-only update.
+	rec = doJSON(t, h, http.MethodPut, "/api/devices/"+created.ID, map[string]any{
+		"faceplate": map[string]any{
+			"model":  "mikrotik/crs326",
+			"parts":  map[string]any{"sfp1": "dac"},
+			"layout": nil,
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT faceplate-only status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var fpResp struct {
+		ID        string         `json:"id"`
+		Faceplate map[string]any `json:"faceplate"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &fpResp); err != nil {
+		t.Fatalf("unmarshal faceplate response: %v", err)
+	}
+	if fpResp.ID != created.ID || fpResp.Faceplate["source"] != "override" || fpResp.Faceplate["gear"] != "mikrotik/crs326" {
+		t.Fatalf("unexpected faceplate response: %#v", fpResp)
+	}
+	override, _ := fpResp.Faceplate["override"].(map[string]any)
+	if override["device_id"] != created.ID || override["model"] != "mikrotik/crs326" {
+		t.Fatalf("unexpected override: %#v", override)
+	}
+
+	// Combined manual + faceplate update.
+	rec = doJSON(t, h, http.MethodPut, "/api/devices/"+created.ID, map[string]any{
+		"manual": map[string]any{"name": "core-sw", "model": "CRS326-24G"},
+		"faceplate": map[string]any{
+			"model":  "nb/mikrotik-crs326",
+			"layout": map[string]any{"model": "CRS326", "height_u": 2, "groups": []any{}},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT manual+faceplate status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Verify both device and ports reflect the updates.
+	rec = doJSON(t, h, http.MethodGet, "/api/devices/"+created.ID, nil)
+	var dev map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &dev)
+	if dev["name"] != "core-sw" || dev["model"] != "CRS326-24G" {
+		t.Fatalf("device after combined update = %#v", dev)
+	}
+
+	rec = doJSON(t, h, http.MethodGet, "/api/devices/"+created.ID+"/ports", nil)
+	var ports map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &ports)
+	fp, _ := ports["faceplate"].(map[string]any)
+	if fp["gear"] != "nb/mikrotik-crs326" || fp["height_u"] != float64(2) {
+		t.Fatalf("ports faceplate after combined update = %#v", fp)
+	}
+
+	// Clear faceplate with null.
+	rec = doJSON(t, h, http.MethodPut, "/api/devices/"+created.ID, map[string]any{"faceplate": nil})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT clear faceplate status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/devices/"+created.ID+"/ports", nil)
+	ports = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &ports)
+	if ports["faceplate"] != nil {
+		t.Fatalf("ports faceplate after clear = %#v, want nil", ports["faceplate"])
+	}
+}
+
+func TestPortMapAndDeviceExports(t *testing.T) {
+	s, err := store.OpenDemo(demo.Build())
+	if err != nil {
+		t.Fatalf("OpenDemo: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	h := newMux("v0.1.0", testAssets(), s, true)
+
+	// GET /api/portmap?format=csv
+	rec := doJSON(t, h, http.MethodGet, "/api/portmap?format=csv", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/portmap?format=csv status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/csv") {
+		t.Fatalf("portmap csv Content-Type = %q", ct)
+	}
+	rows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil || len(rows) < 2 {
+		t.Fatalf("portmap csv parse failed: err=%v rows=%d", err, len(rows))
+	}
+
+	// Filtered by device.
+	rec = doJSON(t, h, http.MethodGet, "/api/portmap?format=csv&device=sw-core", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/portmap?format=csv&device=sw-core status = %d", rec.Code)
+	}
+	filteredRows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil || len(filteredRows) < 2 || len(filteredRows) >= len(rows) {
+		t.Fatalf("filtered portmap rows = %d, full = %d, err = %v", len(filteredRows), len(rows), err)
+	}
+
+	// GET /api/portmap?format=cables
+	rec = doJSON(t, h, http.MethodGet, "/api/portmap?format=cables", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/portmap?format=cables status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	cableRows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil || len(cableRows) != 7 { // 1 header + 6 demo cables
+		t.Fatalf("cables csv rows = %d, want 7 (err=%v)", len(cableRows), err)
+	}
+
+	// GET /api/portmap?format=pdf
+	rec = doJSON(t, h, http.MethodGet, "/api/portmap?format=pdf", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/portmap?format=pdf status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/pdf" {
+		t.Fatalf("portmap pdf Content-Type = %q", ct)
+	}
+	pdf := rec.Body.String()
+	if !strings.HasPrefix(pdf, "%PDF-1.4\n") || !strings.HasSuffix(pdf, "%%EOF\n") {
+		t.Fatalf("invalid PDF wrapper: start=%q end=%q", pdf[:min(16, len(pdf))], pdf[max(0, len(pdf)-16):])
+	}
+
+	// Error cases for /api/portmap
+	rec = doJSON(t, h, http.MethodGet, "/api/portmap?format=xml", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /api/portmap?format=xml status = %d, want 400", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/portmap?format=csv&device=missing", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/portmap?device=missing status = %d, want 404", rec.Code)
+	}
+
+	// GET /api/devices.csv
+	rec = doJSON(t, h, http.MethodGet, "/api/devices.csv", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/devices.csv status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/csv") {
+		t.Fatalf("devices.csv Content-Type = %q", ct)
+	}
+	devRows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil || len(devRows) != 12 { // 1 header + 11 demo devices
+		t.Fatalf("devices.csv rows = %d, want 12 (err=%v)", len(devRows), err)
+	}
+
+	// GET /api/devices.md
+	rec = doJSON(t, h, http.MethodGet, "/api/devices.md", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/devices.md status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/markdown") {
+		t.Fatalf("devices.md Content-Type = %q", ct)
+	}
+	md := rec.Body.String()
+	if !strings.Contains(md, "| Name | Kind |") || !strings.Contains(md, "crs326-core") {
+		t.Fatalf("unexpected devices.md content: %q", md[:min(200, len(md))])
+	}
+
+	// Unsupported extension -> 404
+	rec = doJSON(t, h, http.MethodGet, "/api/devices.xml", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/devices.xml status = %d, want 404", rec.Code)
 	}
 }
